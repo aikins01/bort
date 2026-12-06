@@ -605,6 +605,165 @@ func TestPlanKeepsExportedRawRouteServiceWhenAnotherContainerShadowsIt(t *testin
 	}
 }
 
+func TestCoolifyPreviewPreservesSourceAndBlocksUnsupportedImports(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		server   string
+		private  bool
+		mount    *manifest.Mount
+		warning  string
+		wantGate string
+	}{
+		{name: "ordinary compose", mode: "docker-compose", private: true},
+		{name: "swarm stack", mode: "stack", private: true, wantGate: "source.dokploy_mode_unsupported"},
+		{name: "unknown mode", private: true, wantGate: "source.dokploy_mode_unsupported"},
+		{name: "remote server", mode: "docker-compose", server: "remote-id", private: true, wantGate: "source.dokploy_remote_server"},
+		{name: "redacted compose", mode: "docker-compose", wantGate: "source.dokploy_raw_compose_required"},
+		{name: "incomplete discovery", mode: "docker-compose", private: true, warning: "dokploy.runtime_missing", wantGate: "dokploy.runtime_missing"},
+		{name: "writable bind", mode: "docker-compose", private: true, mount: &manifest.Mount{Type: "bind", Source: "/srv/data", Target: "/data", RW: true}, wantGate: "volume.coolify_writable_bind_unsupported"},
+		{name: "readonly bind", mode: "docker-compose", private: true, mount: &manifest.Mount{Type: "bind", Source: "/srv/config", Target: "/config", RW: false}, wantGate: "state.coolify_transfer_unimplemented"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			app := manifest.App{
+				ID: "dokploy:compose:source-id", Name: "api", Platform: "dokploy", Runtime: "compose",
+				Metadata: map[string]string{"dokploy.composeType": tc.mode, "dokploy.serverId": tc.server, "dokploy.project": "shop", "dokploy.environment": "production"},
+				Compose:  &manifest.ComposeSource{Raw: "services:\n  web:\n    image: nginx:alpine\n"},
+				Services: []manifest.Service{{ID: "source-container", Name: "web", Image: "nginx:alpine"}},
+				Routes:   []manifest.Route{{Host: "shop.example.com", ServiceName: "web", Port: "80"}},
+			}
+			if tc.mount != nil {
+				app.Services[0].Mounts = []manifest.Mount{*tc.mount}
+			}
+			if tc.warning != "" {
+				app.Warnings = []manifest.Warning{{Code: tc.warning, Message: "runtime evidence is incomplete"}}
+			}
+			summary, err := exporter.Export(manifest.Manifest{Source: manifest.Source{Platform: "dokploy", DockerEngineID: "local-engine"}, Apps: []manifest.App{app}}, exporter.Options{OutputDir: dir, IncludeEnvValues: tc.private})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if summary.Apps[0].SourceID != app.ID || summary.Apps[0].SourceDeploymentMode != tc.mode || summary.Apps[0].SourceServerID != tc.server {
+				t.Fatalf("lost source identity: %#v", summary.Apps[0])
+			}
+			result, err := Plan(Options{BundleDir: dir, Target: "coolify"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.SourceDockerEngineID != "local-engine" || result.Target != "coolify" {
+				t.Fatalf("unexpected preview: %#v", result)
+			}
+			plan := result.Apps[0]
+			if tc.mount != nil {
+				assertGate(t, plan, GateCoolifyLiveUnsupported)
+			} else {
+				assertNoGate(t, plan, GateCoolifyLiveUnsupported)
+			}
+			assertNoGate(t, plan, "source.dokploy_fence_unproven")
+			if tc.wantGate != "" {
+				assertGate(t, plan, tc.wantGate)
+			}
+			if tc.mode == "docker-compose" {
+				assertNoGate(t, plan, "source.dokploy_mode_unsupported")
+			}
+			if tc.mount == nil || !tc.mount.RW {
+				assertNoGate(t, plan, "volume.coolify_writable_bind_unsupported")
+			}
+			resources := plan.TargetResources
+			if resources == nil || resources.Dokploy != nil || !resources.DryRun || resources.Coolify == nil || resources.Coolify.InstantDeploy {
+				t.Fatalf("unsafe target preview: %#v", resources)
+			}
+			if resources.Coolify.Project == nil || resources.Coolify.Project.Name != "shop" || resources.Coolify.Project.Environment != "production" {
+				t.Fatalf("lost source grouping: %#v", resources.Coolify)
+			}
+		})
+	}
+}
+
+func TestCoolifyPreviewRejectsAmbiguousAppNames(t *testing.T) {
+	m := manifest.Manifest{Source: manifest.Source{Platform: "dokploy"}, Apps: []manifest.App{
+		{ID: "dokploy:compose:first", Name: "web", Platform: "dokploy"},
+		{ID: "dokploy:compose:second", Name: "web", Platform: "dokploy"},
+		{ID: "dokploy:compose:spaced", Name: "my app", Platform: "dokploy"},
+		{ID: "dokploy:compose:dashed", Name: "my-app", Platform: "dokploy"},
+	}}
+	dir := t.TempDir()
+	if _, err := exporter.Export(m, exporter.Options{OutputDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Plan(Options{BundleDir: dir, Target: "coolify"}); err == nil || !strings.Contains(err.Error(), "duplicate Dokploy app name") {
+		t.Fatalf("ambiguous plan accepted: %v", err)
+	}
+	selected, err := Plan(Options{BundleDir: dir, Target: "coolify", AppName: "dokploy:compose:second"})
+	if err != nil || len(selected.Apps) != 1 {
+		t.Fatalf("exact-ID selection cannot be planned: %#v, %v", selected.Apps, err)
+	}
+	if _, err := Plan(Options{BundleDir: dir, Target: "coolify", AppName: "my-app"}); err == nil || !strings.Contains(err.Error(), "select one resource by its exact source ID") {
+		t.Fatalf("selection matching two apps by slug accepted: %v", err)
+	}
+	dir = t.TempDir()
+	if _, err := exporter.Export(m, exporter.Options{OutputDir: dir, AppName: "dokploy:compose:second"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Plan(Options{BundleDir: dir, Target: "coolify"}); err != nil {
+		t.Fatalf("exact-ID export cannot be planned: %v", err)
+	}
+	if _, err := Plan(Options{BundleDir: dir, Target: "dokploy"}); err == nil {
+		t.Fatal("Dokploy source accepted as forward migration")
+	}
+}
+
+func TestCoolifyPartialRunBlocksHostWideRouteHandoff(t *testing.T) {
+	compose := &manifest.ComposeSource{Raw: "services:\n  web:\n    image: nginx:alpine\n"}
+	m := manifest.Manifest{Source: manifest.Source{Platform: "dokploy"}, Apps: []manifest.App{
+		{ID: "dokploy:compose:web", Name: "web", Platform: "dokploy", Runtime: "compose", Compose: compose,
+			Routes: []manifest.Route{{Host: "web.example.com", ServiceName: "web", Port: "80"}}},
+		{ID: "dokploy:compose:worker", Name: "worker", Platform: "dokploy", Runtime: "compose", Compose: compose},
+		{ID: "dokploy:compose:api", Name: "api", Platform: "dokploy", Runtime: "compose", Compose: &manifest.ComposeSource{
+			Raw: "services:\n  api:\n    image: nginx:alpine\n    labels:\n      - traefik.http.routers.api.rule=Host(`api.example.com`)\n"}},
+		{ID: "dokploy:compose:stack", Name: "stack", Platform: "dokploy", Runtime: "compose", Compose: &manifest.ComposeSource{
+			Raw: "services:\n  stack:\n    image: nginx:alpine\n    deploy:\n      labels:\n        traefik.http.routers.stack.rule: Host(`stack.example.com`)\n"}},
+		{ID: "dokploy:compose:repo", Name: "repo", Platform: "dokploy", Runtime: "compose"},
+		{ID: "dokploy:application:blog", Name: "blog", Platform: "dokploy", Runtime: "application"},
+		{ID: "dokploy:postgres:db", Name: "db", Platform: "dokploy", Runtime: "postgres"},
+		{ID: "dokploy:compose:edge", Name: "edge", Platform: "dokploy", Runtime: "compose", Compose: compose,
+			Metadata: map[string]string{"dokploy.serverId": "remote"}, Routes: []manifest.Route{{Host: "edge.example.com", ServiceName: "web", Port: "80"}}},
+	}}
+	dir := t.TempDir()
+	if _, err := exporter.Export(m, exporter.Options{OutputDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		app     string
+		blocked bool
+	}{
+		{app: "web", blocked: true},
+		{app: "worker", blocked: false},
+		{app: "api", blocked: false},
+		{app: "", blocked: false},
+	} {
+		result, err := Plan(Options{BundleDir: dir, Target: "coolify", AppName: tc.app})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, app := range result.Apps {
+			if app.Name == "api" || app.Name == "stack" || app.Name == "repo" {
+				assertGate(t, app, "route.coolify_label_routes_unsupported")
+			} else {
+				assertNoGate(t, app, "route.coolify_label_routes_unsupported")
+			}
+			if !tc.blocked || app.Name != "web" {
+				assertNoGate(t, app, "route.coolify_partial_handoff")
+				continue
+			}
+			assertGate(t, app, "route.coolify_partial_handoff")
+			if message := app.Gates[len(app.Gates)-1].Message; app.Readiness != ReadinessBlocked || !strings.Contains(message, "cut off api, stack, repo, blog;") {
+				t.Fatalf("gate does not block or name the resources left behind: %#v", app.Gates)
+			}
+		}
+	}
+}
+
 func mustReadFile(t *testing.T, path string) string {
 	t.Helper()
 	contents, err := os.ReadFile(path)

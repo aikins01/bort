@@ -329,30 +329,34 @@ func TestReleasedHostOwnerSurvivesNextRunClaim(t *testing.T) {
 }
 
 func TestHostOwnerReleaseMarkerKeepsUnreleasedOwnerPending(t *testing.T) {
-	resetDokployTrafficOwner(t)
-	now := time.Now().UTC()
-	run := persistRunFixture(t, migrationRun{Name: "run-a", RunDir: filepath.Join(t.TempDir(), "run-a"), Target: "dokploy", CreatedAt: now, BundleDigest: "digest-a", RollbackStartedAt: &now, RolledBackAt: &now})
-	if err := claimDokployHostOwnership(run, "http://127.0.0.1:3030", dokployCredentialID("token-a")); err != nil {
-		t.Fatal(err)
-	}
-	if err := markDokployTrafficSource(run); err != nil {
-		t.Fatal(err)
-	}
-	if err := markRunHostOwnerReleaseStartedLocked(run); err != nil {
-		t.Fatal(err)
-	}
-	loaded := reloadRunFixture(t, run)
-	if pending, err := completedDokployOwnerFinalization(loaded); err != nil || !pending {
-		t.Fatalf("marker without a released owner must still require release: pending=%t err=%v", pending, err)
-	}
-	if err := releaseDokployTrafficOwner(loaded.Run); err != nil {
-		t.Fatal(err)
-	}
-	owner, _, err := readDokployTrafficOwner()
-	if err != nil || owner.Authority != dokployTrafficReleased {
-		t.Fatalf("expected released owner, got %#v err=%v", owner, err)
-	}
-	if pending, err := completedDokployOwnerFinalization(loaded); err != nil || pending {
-		t.Fatalf("release did not finalize: pending=%t err=%v", pending, err)
+	for _, target := range []string{"dokploy", "coolify"} {
+		t.Run(target, func(t *testing.T) {
+			resetDokployTrafficOwner(t)
+			now := time.Now().UTC()
+			run := persistRunFixture(t, migrationRun{Name: "run-a", RunDir: filepath.Join(t.TempDir(), "run-a"), Target: target, CreatedAt: now, BundleDigest: "digest-a", RollbackStartedAt: &now, RolledBackAt: &now})
+			if err := claimDokployHostOwnership(run, "http://127.0.0.1:3030", dokployCredentialID("token-a")); err != nil {
+				t.Fatal(err)
+			}
+			if err := markDokployTrafficSource(run); err != nil {
+				t.Fatal(err)
+			}
+			if err := markRunHostOwnerReleaseStartedLocked(run); err != nil {
+				t.Fatal(err)
+			}
+			loaded := reloadRunFixture(t, run)
+			if pending, err := completedDokployOwnerFinalization(loaded); err != nil || !pending {
+				t.Fatalf("marker without a released owner must still require release: pending=%t err=%v", pending, err)
+			}
+			if err := releaseDokployTrafficOwner(loaded.Run); err != nil {
+				t.Fatal(err)
+			}
+			owner, _, err := readDokployTrafficOwner()
+			if err != nil || owner.Authority != dokployTrafficReleased {
+				t.Fatalf("expected released owner, got %#v err=%v", owner, err)
+			}
+			if pending, err := completedDokployOwnerFinalization(loaded); err != nil || pending {
+				t.Fatalf("release did not finalize: pending=%t err=%v", pending, err)
+			}
+		})
 	}
 }

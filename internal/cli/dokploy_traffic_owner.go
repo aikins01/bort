@@ -215,7 +215,7 @@ func validateInlineDokploySetup(run migrationRun, applied runApplied, targetOrig
 		return fmt.Errorf("Dokploy host is owned by %s; refusing inline target setup for run %q", dokployOwnerRunLabel(owner), run.Name)
 	}
 	if targetOrigin != "" && owner.TargetOrigin != targetOrigin {
-		return fmt.Errorf("migration run %q owns Dokploy traffic for target %q, not %q", run.Name, owner.TargetOrigin, targetOrigin)
+		return fmt.Errorf("migration run %q owns Dokploy traffic for target origin %q, not %q; point %s back at the recorded origin", run.Name, owner.TargetOrigin, targetOrigin, targetURLVariable(run))
 	}
 	if owner.TargetCredentialID != "" {
 		return fmt.Errorf("migration run %q is bound to an existing Dokploy credential identity; restore the exact original credential instead of creating or storing a replacement", run.Name)
@@ -286,7 +286,7 @@ func validateDokployTrafficResume(run migrationRun, plan dokploy.Plan, applied r
 		return fmt.Errorf("Dokploy host is owned by %s; refusing run %q because shared target resources cannot be mutated by independent runs safely", dokployOwnerRunLabel(owner), run.Name)
 	}
 	if owner.TargetOrigin != targetOrigin {
-		return fmt.Errorf("migration run %q owns Dokploy traffic for target %q, not %q", run.Name, owner.TargetOrigin, targetOrigin)
+		return fmt.Errorf("migration run %q owns Dokploy traffic for target origin %q, not %q; point %s back at the recorded origin", run.Name, owner.TargetOrigin, targetOrigin, targetURLVariable(run))
 	}
 	if owner.TargetCredentialID == "" {
 		for _, recorded := range applied.Steps {
@@ -295,7 +295,7 @@ func validateDokployTrafficResume(run migrationRun, plan dokploy.Plan, applied r
 			}
 		}
 	} else if owner.TargetCredentialID != targetCredentialID {
-		return fmt.Errorf("migration run %q owns Dokploy traffic with a different target credential identity; restore the exact Dokploy API key this run claimed the host with and retry", run.Name)
+		return fmt.Errorf("migration run %q owns Dokploy traffic with a different target credential identity; restore the exact %s this run claimed the host with and retry", run.Name, targetTokenVariable(run))
 	}
 	return nil
 }
@@ -317,10 +317,10 @@ func claimDokployHostOwnership(run migrationRun, targetOrigin, targetCredentialI
 			return fmt.Errorf("Dokploy host is owned by %s; refusing run %q", dokployOwnerRunLabel(owner), run.Name)
 		}
 		if owner.TargetOrigin != targetOrigin {
-			return fmt.Errorf("migration run %q owns Dokploy traffic for target %q, not %q", run.Name, owner.TargetOrigin, targetOrigin)
+			return fmt.Errorf("migration run %q owns Dokploy traffic for target origin %q, not %q; point %s back at the recorded origin", run.Name, owner.TargetOrigin, targetOrigin, targetURLVariable(run))
 		}
 		if owner.TargetCredentialID != "" && owner.TargetCredentialID != targetCredentialID {
-			return fmt.Errorf("migration run %q owns Dokploy traffic with a different target credential identity; restore the exact Dokploy API key this run claimed the host with and retry", run.Name)
+			return fmt.Errorf("migration run %q owns Dokploy traffic with a different target credential identity; restore the exact %s this run claimed the host with and retry", run.Name, targetTokenVariable(run))
 		}
 	}
 	runDir, err := dokployTrafficRunDir(run)
@@ -427,7 +427,7 @@ func validateCurrentDokployTrafficOwner(run loadedMigrationRun, allowSource bool
 }
 
 func completedDokployOwnerFinalization(run loadedMigrationRun) (bool, error) {
-	if run.Run.Target != "dokploy" || run.Applied.APIVersion != appliedAPIVersion || run.Applied.RecoveryProtocol != appliedRecoveryProtocol || run.Run.CommittedAt == nil && run.Run.RolledBackAt == nil {
+	if (run.Run.Target != "dokploy" && run.Run.Target != "coolify") || run.Applied.APIVersion != appliedAPIVersion || run.Applied.RecoveryProtocol != appliedRecoveryProtocol || run.Run.CommittedAt == nil && run.Run.RolledBackAt == nil {
 		return false, nil
 	}
 	if run.Run.ResolvedAuthority == dokployTrafficSource && run.Run.AuthorityFinalizedAt != nil {
@@ -545,8 +545,22 @@ func updateDokployTrafficAuthority(run migrationRun, targetOrigin, authority str
 		return fmt.Errorf("migration run %q does not own the durable Dokploy traffic handoff", run.Name)
 	}
 	if targetOrigin != "" && owner.TargetOrigin != targetOrigin {
-		return fmt.Errorf("migration run %q owns Dokploy traffic for target %q, not %q", run.Name, owner.TargetOrigin, targetOrigin)
+		return fmt.Errorf("migration run %q owns Dokploy traffic for target origin %q, not %q; point %s back at the recorded origin", run.Name, owner.TargetOrigin, targetOrigin, targetURLVariable(run))
 	}
 	owner.Authority = authority
 	return writeDokployTrafficOwner(owner)
+}
+
+func targetURLVariable(run migrationRun) string {
+	if run.Target == "coolify" {
+		return "BORT_COOLIFY_URL"
+	}
+	return "BORT_DOKPLOY_URL"
+}
+
+func targetTokenVariable(run migrationRun) string {
+	if run.Target == "coolify" {
+		return "BORT_COOLIFY_TOKEN"
+	}
+	return "BORT_DOKPLOY_TOKEN"
 }

@@ -636,6 +636,52 @@ func TestExportUsesGeneratedComposeServiceInRouteArtifacts(t *testing.T) {
 	}
 }
 
+func TestDokployExportRequiresPrivateModeForRawCompose(t *testing.T) {
+	const dotenv = "QUOTED='literal $VALUE'\nMULTILINE=\"first\nsecond\"\nEMPTY=\n"
+	m := manifest.Manifest{Source: manifest.Source{Platform: "dokploy"}, Apps: []manifest.App{{
+		ID: "dokploy:compose:one", Name: "web", Platform: "dokploy",
+		Metadata: map[string]string{"dokploy.env": dotenv},
+		Compose:  &manifest.ComposeSource{Raw: "services:\n  web:\n    image: nginx:alpine\n    environment:\n      PASSWORD: inline-secret\n"},
+		Services: []manifest.Service{{Name: "web", Image: "nginx:alpine"}},
+	}}}
+	for _, private := range []bool{false, true} {
+		dir := t.TempDir()
+		summary, err := Export(m, Options{OutputDir: dir, IncludeEnvValues: private})
+		if err != nil {
+			t.Fatal(err)
+		}
+		compose := readFile(t, filepath.Join(dir, summary.Apps[0].Directory, "compose.yaml"))
+		if strings.Contains(compose, "inline-secret") != private {
+			t.Fatalf("private=%t: unexpected secret handling: %s", private, compose)
+		}
+		if (summary.Apps[0].ComposeSource == ComposeSourceRaw) != private {
+			t.Fatalf("misreported Compose provenance: %#v", summary.Apps[0])
+		}
+		envPath := filepath.Join(dir, summary.Apps[0].Directory, ".env")
+		if private {
+			if got := readFile(t, envPath); got != dotenv {
+				t.Fatalf("dotenv changed: %q", got)
+			}
+			assertMode(t, envPath, 0o600)
+		} else if _, err := os.Stat(envPath); !os.IsNotExist(err) {
+			t.Fatalf("redacted export wrote private dotenv: %v", err)
+		}
+		runbook := readFile(t, filepath.Join(dir, summary.Apps[0].Directory, "migration-runbook.md"))
+		if !strings.Contains(runbook, "stateless same-host maintenance") || strings.Contains(runbook, "add Dokploy domains") {
+			t.Fatalf("wrong-direction runbook: %s", runbook)
+		}
+	}
+	m.Apps[0].Metadata["dokploy.createEnvFile"] = "false"
+	dir := t.TempDir()
+	summary, err := Export(m, Options{OutputDir: dir, IncludeEnvValues: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, summary.Apps[0].Directory, ".env")); !os.IsNotExist(err) {
+		t.Fatalf("exported a dotenv the source Compose never read: %v", err)
+	}
+}
+
 func readFile(t *testing.T, path string) string {
 	t.Helper()
 	contents, err := os.ReadFile(path)

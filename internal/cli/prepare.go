@@ -54,6 +54,10 @@ func writePrepareText(w io.Writer, result preparer.Result) {
 			dokploy := app.TargetResources.Dokploy
 			fmt.Fprintf(w, "  dokploy dry-run: compose app %s (%s), %d domains, %d env files, %d volumes\n", dokploy.ComposeApp.Name, dokploy.ComposeApp.Readiness, len(dokploy.Domains), len(dokploy.EnvFiles), len(dokploy.Volumes))
 		}
+		if app.TargetResources != nil && app.TargetResources.Coolify != nil {
+			coolify := app.TargetResources.Coolify
+			fmt.Fprintf(w, "  coolify dry-run: custom Compose service %s, instant_deploy=false, %d domains, %d env files, %d volumes\n", coolify.ServiceName, len(app.Resources.Domains), len(app.Resources.EnvFiles), len(app.Resources.Volumes))
+		}
 		if len(app.Gates) > 0 {
 			fmt.Fprintln(w, "  gates:")
 			for _, gate := range app.Gates {

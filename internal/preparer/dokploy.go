@@ -6,6 +6,7 @@ type TargetResources struct {
 	Platform string            `json:"platform"`
 	DryRun   bool              `json:"dryRun"`
 	Dokploy  *DokployResources `json:"dokploy,omitempty"`
+	Coolify  *CoolifyResources `json:"coolify,omitempty"`
 }
 
 type DokployResources struct {

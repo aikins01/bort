@@ -76,16 +76,16 @@ func (c *Client) ReconcileTargetTrafficAuthority(ctx context.Context) error {
 	}
 	if found && source.State.Running {
 		if err := applyPreparedProxyState(ctx, runner, source, false); err != nil {
-			return c.restoreProxyAfterFailedHandoff(err, runner, true, source, target, c.verifySourceTrafficAuthority)
+			return c.restoreProxyAfterFailedHandoff(err, runner, true, source, target, c.VerifySourceTrafficAuthority)
 		}
 	}
 	if !target.State.Running {
 		if err := applyPreparedProxyState(ctx, runner, target, true); err != nil {
-			return c.restoreProxyAfterFailedHandoff(err, runner, found, source, target, c.verifySourceTrafficAuthority)
+			return c.restoreProxyAfterFailedHandoff(err, runner, found, source, target, c.VerifySourceTrafficAuthority)
 		}
 	}
 	if err := c.VerifyTargetTrafficAuthority(ctx); err != nil {
-		return c.restoreProxyAfterFailedHandoff(err, runner, found, source, target, c.verifySourceTrafficAuthority)
+		return c.restoreProxyAfterFailedHandoff(err, runner, found, source, target, c.VerifySourceTrafficAuthority)
 	}
 	return nil
 }
@@ -110,7 +110,7 @@ func (c *Client) ReconcileSourceTrafficAuthority(ctx context.Context) error {
 			return c.restoreProxyAfterFailedHandoff(err, runner, found, target, source, c.VerifyTargetTrafficAuthority)
 		}
 	}
-	if err := c.verifySourceTrafficAuthority(ctx); err != nil {
+	if err := c.VerifySourceTrafficAuthority(ctx); err != nil {
 		return c.restoreProxyAfterFailedHandoff(err, runner, found, target, source, c.VerifyTargetTrafficAuthority)
 	}
 	return nil
@@ -194,7 +194,29 @@ func updateAndVerifyProxyRestartPolicy(ctx context.Context, runner dockerRunner,
 	return nil
 }
 
-func (c *Client) verifySourceTrafficAuthority(ctx context.Context) error {
+// CoolifyProxyServing reports which proxy holds the host's routes from the
+// running state of both containers alone: true when coolify-proxy runs and
+// dokploy-traefik does not, false otherwise. A missing container counts as
+// not running. Both running, or an inspect that fails for another reason, is
+// an error, because the owner is then unknown.
+func (c *Client) CoolifyProxyServing(ctx context.Context) (bool, error) {
+	inspectCtx, cancel := context.WithTimeout(ctx, dockerStartTimeout)
+	defer cancel()
+	running := map[string]bool{}
+	for _, name := range []string{coolifyProxyContainer, dokployProxyContainer} {
+		container, err := inspectContainer(inspectCtx, c.dockerRunner(), name)
+		if err != nil && !isContainerMissingErr(err) {
+			return false, fmt.Errorf("inspect proxy container %s: %w", name, err)
+		}
+		running[name] = err == nil && container.State.Running
+	}
+	if running[coolifyProxyContainer] && running[dokployProxyContainer] {
+		return false, fmt.Errorf("cannot tell which proxy holds the routes: both %s and %s are running", coolifyProxyContainer, dokployProxyContainer)
+	}
+	return running[coolifyProxyContainer], nil
+}
+
+func (c *Client) VerifySourceTrafficAuthority(ctx context.Context) error {
 	verifyCtx, cancel := context.WithTimeout(ctx, dockerStartTimeout)
 	defer cancel()
 	target, err := inspectContainer(verifyCtx, c.dockerRunner(), dokployProxyContainer)

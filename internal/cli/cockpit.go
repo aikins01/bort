@@ -202,6 +202,10 @@ func writeCockpitPhaseGuidance(w io.Writer, st *styler, run loadedMigrationRun, 
 			fmt.Fprintf(w, "%s\n", st.muted(fmt.Sprintf("Target is live. Verify it through the rollback window, then run `%s` to retire the source; if validation fails, run `%s` to roll back stateless traffic.", runScopedCommand(run, "commit --apply"), runScopedCommand(run, "rollback --live"))))
 		}
 	case "committed":
+		if run.Run.Target == "coolify" {
+			fmt.Fprintf(w, "%s\n", st.muted(fmt.Sprintf("Coolify target accepted and source containers stopped with restart=no. Next, %s.", summary.Next.Action)))
+			break
+		}
 		fmt.Fprintf(w, "%s\n", st.muted(fmt.Sprintf("Target accepted and source containers retired. Run `%s` to audit leftovers.", runScopedCommand(run, "cleanup"))))
 	case "committing":
 		if strings.HasPrefix(summary.Next.Action, "wait for the active Dokploy host operation") {
@@ -210,6 +214,10 @@ func writeCockpitPhaseGuidance(w io.Writer, st *styler, run loadedMigrationRun, 
 			fmt.Fprintf(w, "%s\n", st.muted(fmt.Sprintf("Source retirement is in progress and rollback is no longer available; %s.", summary.Next.Action)))
 		}
 	case "rolled back":
+		if run.Run.Target == "coolify" {
+			fmt.Fprintf(w, "%s\n", st.muted("Rollback returned traffic to the source; the stopped Coolify service remains. Next, "+summary.Next.Action+"."))
+			break
+		}
 		fmt.Fprintf(w, "%s\n", st.muted("Rollback returned traffic to the source; the Dokploy target resources remain on the server. To migrate again, "+summary.Next.Action+"."))
 	case "rolling back":
 		if strings.HasPrefix(summary.Next.Action, "wait for the active Dokploy host operation") {

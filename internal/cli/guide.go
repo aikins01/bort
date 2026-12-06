@@ -26,6 +26,7 @@ type guidedSetup struct {
 	Target       string
 	RunName      string
 	ManifestPath string
+	AppName      string
 }
 
 type guideChoice struct {
@@ -209,7 +210,7 @@ func refreshRunSourceBundle(ctx context.Context, run migrationRun) (string, stri
 	if err != nil {
 		return "", "", err
 	}
-	bundleDir, err := exportRunSourceBundle(runDir, m, run.AppName)
+	bundleDir, err := exportRunSourceBundle(runDir, m, run.AppName, run.Target)
 	if err != nil {
 		_ = os.Remove(manifestPath)
 		return "", "", err
@@ -352,7 +353,7 @@ func createMigrationRunFromSource(ctx context.Context, setup guidedSetup, observ
 		}
 	}()
 
-	bundleDir, err := exportRunSourceBundle(runDir, m, "")
+	bundleDir, err := exportRunSourceBundle(runDir, m, setup.AppName, setup.Target)
 	if err != nil {
 		return loadedMigrationRun{}, err
 	}
@@ -361,6 +362,7 @@ func createMigrationRunFromSource(ctx context.Context, setup guidedSetup, observ
 	run, err := createMigrationRunLocked(migrationRunOptions{
 		BundleDir:                bundleDir,
 		Target:                   setup.Target,
+		AppName:                  setup.AppName,
 		RunRef:                   runDir,
 		Source:                   setup.Source,
 		ManifestPath:             manifestPath,
@@ -374,7 +376,12 @@ func createMigrationRunFromSource(ctx context.Context, setup guidedSetup, observ
 	return run, nil
 }
 
-func exportRunSourceBundle(runDir string, m manifest.Manifest, appName string) (string, error) {
+func exportRunSourceBundle(runDir string, m manifest.Manifest, appName, target string) (string, error) {
+	if target == "coolify" {
+		// Planning selects the app instead, so it can see the Dokploy resources
+		// a partial route handoff would cut off.
+		appName = ""
+	}
 	bundleDir, err := os.MkdirTemp(runDir, "source-bundle-")
 	if err != nil {
 		return "", err
@@ -392,7 +399,7 @@ func exportRunSourceBundle(runDir string, m manifest.Manifest, appName string) (
 
 func checkSourceRequirements(ctx context.Context, sourceName string) error {
 	switch sourceName {
-	case "docker", "local-docker", "coolify-local":
+	case "docker", "local-docker", "coolify-local", "dokploy":
 	default:
 		return nil
 	}
@@ -462,6 +469,10 @@ func guidedManifest(ctx context.Context, setup guidedSetup, runDir string) (mani
 		Coolify: source.CoolifyOptions{
 			BaseURL: os.Getenv("BORT_COOLIFY_URL"),
 			Token:   os.Getenv("BORT_COOLIFY_TOKEN"),
+		},
+		Dokploy: source.DokployOptions{
+			BaseURL: os.Getenv("BORT_DOKPLOY_URL"),
+			Token:   os.Getenv("BORT_DOKPLOY_TOKEN"),
 		},
 	}
 	scanner, err := scannerFor(setup.Source, scanOptions)
