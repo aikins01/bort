@@ -98,9 +98,14 @@ func (s *stack) fork(name string, extra ...string) View {
 
 func dockerOut(t *testing.T, args ...string) string {
 	t.Helper()
-	out, err := exec.Command("docker", args...).CombinedOutput()
+	// Stdout only: docker run prints image pulls on stderr.
+	out, err := exec.Command("docker", args...).Output()
 	if err != nil {
-		t.Fatalf("docker %v: %v\n%s", args, err, out)
+		var stderr []byte
+		if exit, ok := err.(*exec.ExitError); ok {
+			stderr = exit.Stderr
+		}
+		t.Fatalf("docker %v: %v\n%s%s", args, err, out, stderr)
 	}
 	return strings.TrimSpace(string(out))
 }
