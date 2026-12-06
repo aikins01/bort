@@ -20,8 +20,11 @@ import (
 )
 
 type Scanner struct {
-	DockerPath     string
-	Now            func() time.Time
+	DockerPath string
+	Now        func() time.Time
+	// Host, when set, is the Docker endpoint fork commands resolved from the
+	// user's context. Empty keeps the strict local socket migration uses.
+	Host           string
 	runCommand     func(context.Context, ...string) ([]byte, error)
 	measureCommand func(context.Context, string) (int64, int64, error)
 }
@@ -70,6 +73,9 @@ func (s *Scanner) Scan(ctx context.Context, opts source.ScanOptions) (manifest.M
 	appsByKey := map[string]*manifest.App{}
 	for _, container := range containers {
 		if isDokployTargetContainer(container) {
+			continue
+		}
+		if container.Labels()["bort.fork"] != "" {
 			continue
 		}
 		key, appName, platform := classifyContainer(container)
@@ -367,6 +373,9 @@ func (s *Scanner) run(ctx context.Context, args ...string) ([]byte, error) {
 	}
 
 	env, err := dockercli.LocalEnvironment(os.Environ())
+	if s.Host != "" {
+		env, err = dockercli.EndpointEnvironment(os.Environ(), s.Host), nil
+	}
 	if err != nil {
 		return nil, err
 	}

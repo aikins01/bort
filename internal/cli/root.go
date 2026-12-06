@@ -12,6 +12,10 @@ import (
 
 var version = "0.1.0-dev"
 
+// forkWatchdogCommand runs the detached freeze watchdog; it is not listed in
+// help.
+const forkWatchdogCommand = "__fork-watchdog"
+
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	return RunWithInput(ctx, args, os.Stdin, stdout, stderr)
 }
@@ -67,6 +71,16 @@ func RunWithInput(ctx context.Context, args []string, stdin io.Reader, stdout, s
 		return runInitTarget(ctx, args[1:], stdin, stdout, stderr)
 	case "recover-authority":
 		return runRecoverAuthority(ctx, args[1:], stdout, stderr)
+	case "fork":
+		return runFork(ctx, args[1:], stdout, stderr)
+	case "forks":
+		return runForks(ctx, args[1:], stdout, stderr)
+	case "discard":
+		return runDiscard(ctx, args[1:], stdout, stderr)
+	case "captures":
+		return runCaptures(ctx, args[1:], stdout, stderr)
+	case forkWatchdogCommand:
+		return runForkWatchdog(args[1:], stderr)
 	default:
 		return fmt.Errorf("unknown command %q (run `bort help` for usage)", args[0])
 	}
@@ -93,6 +107,12 @@ func writePrimaryHelp(w io.Writer, st *styler) {
 		{verb: bortCommand("commit --apply"), desc: "accept the target when no source orchestrator can recreate it"},
 		{verb: bortCommand("cleanup"), desc: "audit leftovers; --apply removes safe metadata only"},
 		{verb: bortCommand("cleanup purge"), desc: "purge eligible source leftovers with confirmation"},
+	})
+	writeHelpSection(w, st, "Forks:", []helpLine{
+		{verb: "bort fork [path] --name <name>", desc: "fork a running compose project into an isolated copy"},
+		{verb: "bort forks", desc: "list forks with their URLs and connection details"},
+		{verb: "bort discard <name>", desc: "remove a fork, keeping unpushed work"},
+		{verb: "bort captures [prune]", desc: "list captures, or remove the ones no fork uses"},
 	})
 	writeHelpSection(w, st, "Other:", []helpLine{
 		{verb: "bort help --advanced", desc: "show setup, automation, and artifact commands"},

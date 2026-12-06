@@ -1,0 +1,213 @@
+{
+  "name": "bortshop",
+  "networks": {
+    "default": {
+      "ipam": {},
+      "name": "bortshop_default"
+    },
+    "public": {
+      "external": true,
+      "name": "proxy"
+    }
+  },
+  "secrets": {
+    "api_key": {
+      "file": "/work/tree/api_key.txt",
+      "name": "bortshop_api_key"
+    }
+  },
+  "services": {
+    "cache": {
+      "command": null,
+      "entrypoint": null,
+      "image": "redis:7-alpine",
+      "networks": {
+        "default": null
+      },
+      "volumes": [
+        {
+          "source": "redisdata",
+          "target": "/data",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
+    "db": {
+      "command": null,
+      "entrypoint": null,
+      "environment": {
+        "POSTGRES_DB": "shop",
+        "POSTGRES_PASSWORD": "secret",
+        "POSTGRES_USER": "app"
+      },
+      "healthcheck": {
+        "interval": "1s",
+        "retries": 30,
+        "test": [
+          "CMD-SHELL",
+          "pg_isready -h 127.0.0.1 -U app -d shop"
+        ]
+      },
+      "image": "postgres:17-alpine",
+      "networks": {
+        "default": null
+      },
+      "ports": [
+        {
+          "host_ip": "127.0.0.1",
+          "mode": "ingress",
+          "protocol": "tcp",
+          "published": "55432",
+          "target": 5432
+        }
+      ],
+      "volumes": [
+        {
+          "source": "pgdata",
+          "target": "/var/lib/postgresql/data",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
+    "mailer": {
+      "image": "example/mailer:1",
+      "networks": {
+        "default": null
+      },
+      "profiles": [
+        "mail"
+      ]
+    },
+    "web": {
+      "command": null,
+      "container_name": "shop-web",
+      "depends_on": {
+        "db": {
+          "condition": "service_started",
+          "required": true
+        },
+        "mailer": {
+          "condition": "service_started",
+          "required": true
+        }
+      },
+      "deploy": {
+        "resources": {
+          "limits": {
+            "memory": "256M"
+          }
+        },
+        "restart_policy": {
+          "condition": "always"
+        }
+      },
+      "entrypoint": null,
+      "extra_hosts": [
+        "host.docker.internal=host-gateway",
+        "api.internal=10.0.0.5"
+      ],
+      "image": "traefik/whoami:v1.11",
+      "labels": {
+        "caddy_0": "https://shop.example.com",
+        "com.example.keep": "yes",
+        "coolify.managed": "true",
+        "traefik.enable": "true",
+        "traefik.http.routers.shop.rule": "Host(`shop.example.com`)"
+      },
+      "networks": {
+        "default": {
+          "aliases": [
+            "shop-web"
+          ]
+        },
+        "public": {
+          "aliases": [
+            "www"
+          ]
+        }
+      },
+      "ports": [
+        {
+          "host_ip": "127.0.0.1",
+          "mode": "ingress",
+          "protocol": "tcp",
+          "published": "58080",
+          "target": 80
+        }
+      ],
+      "restart": "always",
+      "secrets": [
+        {
+          "source": "api_key",
+          "target": "/run/secrets/api_key"
+        }
+      ],
+      "volumes": [
+        {
+          "source": "/work/tree/src",
+          "target": "/app",
+          "type": "bind"
+        },
+        {
+          "read_only": true,
+          "source": "/etc/ssl/certs",
+          "target": "/certs",
+          "type": "bind"
+        },
+        {
+          "target": "/cache",
+          "type": "volume"
+        }
+      ]
+    },
+    "writer": {
+      "build": {
+        "context": "/work/tree",
+        "dockerfile_inline": "FROM alpine:3\nRUN apk add --no-cache postgresql17-client\n"
+      },
+      "command": [
+        "psql -q -c 'create table if not exists items (id text primary key, at timestamptz default now())'\nwhile true; do\n  id=$$(date +%s%N)\n  echo \"$$id\" > /uploads/$$id.tmp && mv /uploads/$$id.tmp /uploads/$$id\n  psql -q -c \"insert into items(id) values ('$$id')\"\n  printf 'SADD items %s\\r\\nQUIT\\r\\n' \"$$id\" | nc cache 6379 >/dev/null\ndone\n"
+      ],
+      "depends_on": {
+        "db": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": [
+        "sh",
+        "-c"
+      ],
+      "environment": {
+        "PGDATABASE": "shop",
+        "PGHOST": "db",
+        "PGPASSWORD": "secret",
+        "PGUSER": "app"
+      },
+      "networks": {
+        "default": null
+      },
+      "volumes": [
+        {
+          "source": "uploads",
+          "target": "/uploads",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    }
+  },
+  "volumes": {
+    "pgdata": {
+      "name": "bortshop_pgdata"
+    },
+    "redisdata": {
+      "name": "bortshop_redisdata"
+    },
+    "uploads": {
+      "name": "bortshop_uploads"
+    }
+  }
+}

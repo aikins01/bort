@@ -1,0 +1,62 @@
+# A small stack used by the fork integration tests. The writer stores a file
+# in the uploads volume and then a row that names it, so in any aligned copy
+# every row has its file. It then adds the id to a Redis set, so every member
+# of that set has its row.
+name: bortshop
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: shop
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U app -d shop"]
+      interval: 1s
+      retries: 30
+    ports:
+      - "127.0.0.1::5432"
+  cache:
+    image: redis:7-alpine
+    volumes:
+      - redisdata:/data
+  writer:
+    # Built locally, so it has no repo digest and forks pin it by image ID.
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM alpine:3
+        RUN apk add --no-cache postgresql17-client
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: app
+      PGPASSWORD: secret
+      PGDATABASE: shop
+    volumes:
+      - uploads:/uploads
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        psql -q -c 'create table if not exists items (id text primary key, at timestamptz default now())'
+        while true; do
+          id=$$(date +%s%N)
+          echo "$$id" > /uploads/$$id.tmp && mv /uploads/$$id.tmp /uploads/$$id
+          psql -q -c "insert into items(id) values ('$$id')"
+          printf 'SADD items %s\r\nQUIT\r\n' "$$id" | nc cache 6379 >/dev/null
+        done
+  web:
+    image: traefik/whoami:v1.11
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.shop.rule: Host(`shop.example.com`)
+    ports:
+      - "127.0.0.1::80"
+volumes:
+  pgdata:
+  redisdata:
+  uploads:
