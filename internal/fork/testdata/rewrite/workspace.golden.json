@@ -1,0 +1,252 @@
+{
+  "configs": {
+    "bort-ingress": {
+      "content": "{\n  \"http\": {\n    \"routers\": {\n      \"web\": {\n        \"entryPoints\": [\n          \"web\"\n        ],\n        \"rule\": \"Host(`web.try-checkout.localhost`)\",\n        \"service\": \"web\"\n      }\n    },\n    \"services\": {\n      \"web\": {\n        \"loadBalancer\": {\n          \"servers\": [\n            {\n              \"url\": \"http://web:80\"\n            }\n          ]\n        }\n      }\n    }\n  },\n  \"tcp\": {\n    \"routers\": {\n      \"db\": {\n        \"entryPoints\": [\n          \"pg-db\"\n        ],\n        \"rule\": \"HostSNI(`*`)\",\n        \"service\": \"db\"\n      }\n    },\n    \"services\": {\n      \"db\": {\n        \"loadBalancer\": {\n          \"servers\": [\n            {\n              \"address\": \"db:5432\"\n            }\n          ]\n        }\n      }\n    }\n  }\n}\n"
+    }
+  },
+  "name": "bort-fork-try-checkout",
+  "networks": {
+    "fork": {
+      "driver_opts": {
+        "com.docker.network.bridge.gateway_mode_ipv4": "isolated"
+      },
+      "internal": true,
+      "labels": {
+        "bort.fork": "try-checkout",
+        "bort.fork.source-project": "bortshop"
+      }
+    },
+    "ingress": {
+      "labels": {
+        "bort.fork": "try-checkout",
+        "bort.fork.source-project": "bortshop"
+      }
+    }
+  },
+  "secrets": {
+    "api_key": {
+      "file": "/work/tree/api_key.txt",
+      "name": "bortshop_api_key"
+    }
+  },
+  "services": {
+    "bort-ingress": {
+      "command": [
+        "--providers.file.filename=/etc/bort/ingress.yml",
+        "--entrypoints.web.address=:80",
+        "--global.checknewversion=false",
+        "--global.sendanonymoususage=false",
+        "--log.level=ERROR",
+        "--entrypoints.pg-db.address=:15432"
+      ],
+      "configs": [
+        {
+          "source": "bort-ingress",
+          "target": "/etc/bort/ingress.yml"
+        }
+      ],
+      "image": "traefik:v3.6@sha256:31267173a15b4944e797a76ffd9c419707c8d8b32fe5b610f80cd0cfa05f372d",
+      "labels": {
+        "bort.fork": "try-checkout",
+        "bort.fork.source-project": "bortshop",
+        "bort.service": "bort-ingress",
+        "traefik.enable": "false"
+      },
+      "networks": {
+        "fork": null,
+        "ingress": null
+      },
+      "ports": [
+        {
+          "host_ip": "127.0.0.1",
+          "protocol": "tcp",
+          "target": 80
+        },
+        {
+          "host_ip": "127.0.0.1",
+          "protocol": "tcp",
+          "target": 15432
+        }
+      ],
+      "restart": "no"
+    },
+    "cache": {
+      "command": null,
+      "entrypoint": null,
+      "image": "sha256:redis",
+      "labels": {
+        "bort.fork": "try-checkout",
+        "bort.fork.source-project": "bortshop",
+        "bort.service": "cache",
+        "traefik.enable": "false"
+      },
+      "networks": {
+        "fork": null
+      },
+      "pull_policy": "never",
+      "restart": "no",
+      "volumes": [
+        {
+          "source": "bort-store-cache",
+          "target": "/data",
+          "type": "volume"
+        }
+      ]
+    },
+    "db": {
+      "command": null,
+      "entrypoint": null,
+      "environment": {
+        "POSTGRES_DB": "shop",
+        "POSTGRES_PASSWORD": "secret",
+        "POSTGRES_USER": "app"
+      },
+      "healthcheck": {
+        "interval": "1s",
+        "retries": 30,
+        "test": [
+          "CMD-SHELL",
+          "pg_isready -h 127.0.0.1 -U app -d shop"
+        ]
+      },
+      "image": "sha256:pg",
+      "labels": {
+        "bort.fork": "try-checkout",
+        "bort.fork.source-project": "bortshop",
+        "bort.service": "db",
+        "traefik.enable": "false"
+      },
+      "networks": {
+        "fork": null
+      },
+      "pull_policy": "never",
+      "restart": "no",
+      "volumes": [
+        {
+          "source": "bort-store-db",
+          "target": "/var/lib/postgresql/data",
+          "type": "volume"
+        }
+      ]
+    },
+    "web": {
+      "command": null,
+      "depends_on": {
+        "db": {
+          "condition": "service_started",
+          "required": true
+        }
+      },
+      "deploy": {
+        "resources": {
+          "limits": {
+            "memory": "256M"
+          }
+        }
+      },
+      "entrypoint": null,
+      "extra_hosts": [
+        "api.internal=10.0.0.5"
+      ],
+      "image": "sha256:web",
+      "labels": {
+        "bort.fork": "try-checkout",
+        "bort.fork.source-project": "bortshop",
+        "bort.service": "web",
+        "com.example.keep": "yes",
+        "traefik.enable": "false"
+      },
+      "networks": {
+        "fork": {
+          "aliases": [
+            "shop-web",
+            "www"
+          ]
+        }
+      },
+      "pull_policy": "never",
+      "restart": "no",
+      "secrets": [
+        {
+          "source": "api_key",
+          "target": "/run/secrets/api_key"
+        }
+      ],
+      "volumes": [
+        {
+          "source": "/work/tree/src",
+          "target": "/app",
+          "type": "bind"
+        },
+        {
+          "read_only": true,
+          "source": "/etc/ssl/certs",
+          "target": "/certs",
+          "type": "bind"
+        },
+        {
+          "target": "/cache",
+          "type": "volume"
+        }
+      ]
+    },
+    "writer": {
+      "build": {
+        "context": "/work/tree",
+        "dockerfile_inline": "FROM alpine:3\nRUN apk add --no-cache postgresql17-client\n"
+      },
+      "command": [
+        "psql -q -c 'create table if not exists items (id text primary key, at timestamptz default now())'\nwhile true; do\n  id=$$(date +%s%N)\n  echo \"$$id\" \u003e /uploads/$$id.tmp \u0026\u0026 mv /uploads/$$id.tmp /uploads/$$id\n  psql -q -c \"insert into items(id) values ('$$id')\"\n  printf 'SADD items %s\\r\\nQUIT\\r\\n' \"$$id\" | nc cache 6379 \u003e/dev/null\ndone\n"
+      ],
+      "depends_on": {
+        "db": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": [
+        "sh",
+        "-c"
+      ],
+      "environment": {
+        "PGDATABASE": "shop",
+        "PGHOST": "db",
+        "PGPASSWORD": "secret",
+        "PGUSER": "app"
+      },
+      "image": "bort-fork-try-checkout-writer",
+      "labels": {
+        "bort.fork": "try-checkout",
+        "bort.fork.source-project": "bortshop",
+        "bort.service": "writer",
+        "traefik.enable": "false"
+      },
+      "networks": {
+        "fork": null
+      },
+      "restart": "no",
+      "volumes": [
+        {
+          "source": "uploads",
+          "target": "/uploads",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    }
+  },
+  "volumes": {
+    "bort-store-cache": {
+      "external": true,
+      "name": "bort-fork-try-checkout-store-cache"
+    },
+    "bort-store-db": {
+      "external": true,
+      "name": "bort-fork-try-checkout-store-db"
+    },
+    "uploads": {
+      "external": true,
+      "name": "bort-fork-try-checkout-uploads"
+    }
+  }
+}

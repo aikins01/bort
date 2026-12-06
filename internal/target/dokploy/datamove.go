@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aikins01/bort/internal/pgdump"
 	"github.com/aikins01/bort/internal/preparer"
 	"github.com/aikins01/bort/internal/safepath"
 )
@@ -1002,25 +1003,7 @@ func (c *Client) applyDumpDataStore(ctx context.Context, actx *applyContext, ste
 	}
 	defer file.Close()
 
-	args := []string{"exec"}
-	if creds.Password != "" {
-		pgpassPath, cleanupPgpass, err := stageContainerPgpass(ctx, runner, src.ID, filepath.Dir(dumpPath), creds.Password)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if err := cleanupPgpass(); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: %v; the file holds the postgres database password, remove it manually\n", err)
-			}
-		}()
-		args = append(args, "-e", "PGPASSFILE="+pgpassPath)
-	}
-	args = append(args, src.ID, "pg_dump", "-w",
-		"-U", creds.User,
-		"-d", creds.Database,
-		"-Fc", "--no-owner", "--no-acl",
-	)
-	return runner.Run(ctx, nil, file, args...)
+	return pgdump.Dump(ctx, runner, src.ID, creds, "", filepath.Dir(dumpPath), file)
 }
 
 // applyRestoreDataStore loads the dump file into the target data store
@@ -1319,29 +1302,7 @@ func pgRestoreIntoContainer(ctx context.Context, runner dockerRunner, plan Plan,
 	}
 	defer file.Close()
 
-	args := []string{"exec", "-i"}
-	if creds.Password != "" {
-		pgpassPath, cleanupPgpass, err := stageContainerPgpass(ctx, runner, dst.ID, filepath.Dir(dumpPath), creds.Password)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if err := cleanupPgpass(); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: %v; the file holds the postgres database password, remove it manually\n", err)
-			}
-		}()
-		args = append(args, "-e", "PGPASSFILE="+pgpassPath)
-	}
-	args = append(args, dst.ID, "pg_restore", "-w",
-		"-U", creds.User,
-		"-d", creds.Database,
-		"--clean", "--if-exists", "--no-owner", "--no-acl",
-		"--single-transaction", "--exit-on-error",
-	)
-	if restoreListPath != "" {
-		args = append(args, "-L", restoreListPath)
-	}
-	return runner.Run(ctx, file, nil, args...)
+	return pgdump.Restore(ctx, runner, dst.ID, creds, filepath.Dir(dumpPath), pgdump.RestoreOptions{Clean: true, ListPath: restoreListPath}, file)
 }
 
 func recordMigratedStoreMounts(actx *applyContext, appName string, app preparer.AppPlan, service string, container dockerContainer) error {
@@ -1364,58 +1325,12 @@ func recordMigratedStoreMounts(actx *applyContext, appName string, app preparer.
 	return nil
 }
 
-func pgpassFileContent(password string) string {
-	escaped := strings.NewReplacer(`\`, `\\`, `:`, `\:`).Replace(password)
-	return "*:*:*:*:" + escaped + "\n"
-}
-
-func stageContainerPgpass(ctx context.Context, runner dockerRunner, containerID, hostDir, password string) (string, func() error, error) {
-	noop := func() error { return nil }
-	if strings.ContainsAny(password, "\r\n") {
-		return "", noop, fmt.Errorf("postgres password for %s must not contain newline characters", containerID)
+var (
+	pgpassFileContent    = pgdump.PgpassContent
+	stageContainerPgpass = func(ctx context.Context, runner dockerRunner, containerID, hostDir, password string) (string, func() error, error) {
+		return pgdump.StagePgpass(ctx, runner, containerID, hostDir, password)
 	}
-	tmp, err := os.CreateTemp(hostDir, ".bort-pgpass-")
-	if err != nil {
-		return "", noop, fmt.Errorf("create pgpass file: %w", err)
-	}
-	hostPath := tmp.Name()
-	removeHost := func() error {
-		if err := os.Remove(hostPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove host pgpass file %s: %w", hostPath, err)
-		}
-		return nil
-	}
-	if _, err := tmp.WriteString(pgpassFileContent(password)); err != nil {
-		_ = tmp.Close()
-		_ = removeHost()
-		return "", noop, fmt.Errorf("write pgpass file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = removeHost()
-		return "", noop, fmt.Errorf("close pgpass file: %w", err)
-	}
-
-	containerPath := "/tmp/" + strings.TrimPrefix(filepath.Base(hostPath), ".")
-	if _, err := runner.Output(ctx, "cp", hostPath, containerID+":"+containerPath); err != nil {
-		_ = removeHost()
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, _ = runner.Output(cleanupCtx, "exec", containerID, "rm", "-f", containerPath)
-		cancel()
-		return "", noop, fmt.Errorf("stage pgpass file in %s: %w", containerID, err)
-	}
-	_ = removeHost()
-	cleanup := func() error {
-		hostErr := removeHost()
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_, containerErr := runner.Output(cleanupCtx, "exec", containerID, "rm", "-f", containerPath)
-		if containerErr != nil {
-			containerErr = fmt.Errorf("remove pgpass file %s from container %s: %w", containerPath, containerID, containerErr)
-		}
-		return errors.Join(hostErr, containerErr)
-	}
-	return containerPath, cleanup, nil
-}
+)
 
 func preparePgRestoreList(ctx context.Context, runner dockerRunner, containerID, dumpPath, appName, ref string) (string, func(), error) {
 	noop := func() {}
@@ -1652,69 +1567,13 @@ func isSupabaseRealtimePublicationListLine(fields []string) bool {
 	return len(fields) > 5 && fields[3] == "PUBLICATION" && fields[4] == "-" && fields[5] == "supabase_realtime"
 }
 
-// waitPostgresReady polls pg_isready over loopback TCP inside the target
-// container. the postgres entrypoint runs init scripts against a
-// socket-only temporary server, so a socket probe would let the restore
-// race those scripts; only the final server accepts TCP.
 func waitPostgresReady(ctx context.Context, runner dockerRunner, containerID string, creds postgresCreds) error {
-	deadline := time.Now().Add(targetDiscoveryTimeout)
-	for {
-		args := []string{"exec", containerID, "pg_isready", "-q", "-h", "127.0.0.1", "-U", creds.User, "-d", creds.Database}
-		if err := runner.Run(ctx, nil, nil, args...); err == nil {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("target postgres %s did not accept TCP connections on 127.0.0.1 after %s; the restore needs the final server, not the entrypoint's socket-only init server", containerID, targetDiscoveryTimeout)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(targetDiscoveryDelay):
-		}
-	}
+	return pgdump.WaitReady(ctx, runner, containerID, creds, targetDiscoveryTimeout, targetDiscoveryDelay)
 }
 
-type postgresCreds struct {
-	User     string
-	Password string
-	Database string
-}
+type postgresCreds = pgdump.Creds
 
-func postgresCredsFromEnv(env map[string]string) postgresCreds {
-	user := firstNonEmptyEnv(env, "PGUSER", "POSTGRES_USER")
-	if user == "" {
-		user = "postgres"
-	}
-	db := firstNonEmptyEnv(env, "PGDATABASE", "POSTGRES_DB")
-	if db == "" {
-		db = user
-	}
-	return postgresCreds{
-		User:     user,
-		Password: firstPresentEnv(env, "PGPASSWORD", "POSTGRES_PASSWORD"),
-		Database: db,
-	}
-}
-
-func firstNonEmptyEnv(env map[string]string, keys ...string) string {
-	for _, key := range keys {
-		if value := strings.TrimSpace(env[key]); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
-// firstPresentEnv returns the raw first non-empty value for the given
-// keys without trimming, so passwords are preserved verbatim.
-func firstPresentEnv(env map[string]string, keys ...string) string {
-	for _, key := range keys {
-		if value, ok := env[key]; ok && value != "" {
-			return value
-		}
-	}
-	return ""
-}
+var postgresCredsFromEnv = pgdump.CredsFromEnv
 
 // shouldMigrateDataStore answers whether the apply phase should attempt
 // dump/restore. it skips the user-selected "recreate" and "managed"
