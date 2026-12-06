@@ -44,7 +44,7 @@ services:
       - |
         psql -q -c 'create table if not exists items (id text primary key, at timestamptz default now())'
         while true; do
-          id=$$(date +%s%N)
+          id=$$(date +%s)-$$(cat /proc/sys/kernel/random/uuid)
           echo "$$id" > /uploads/$$id.tmp && mv /uploads/$$id.tmp /uploads/$$id
           psql -q -c "insert into items(id) values ('$$id')"
           printf 'SADD items %s\r\nQUIT\r\n' "$$id" | nc cache 6379 >/dev/null

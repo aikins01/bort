@@ -172,7 +172,7 @@ func TestIntegrationForkIsAlignedIsolatedAndDiscardable(t *testing.T) {
 		// The writer stores the file before the row, so the capture moment
 		// and the fork's own stopped writer can each leave one file ahead.
 		if extra := missing(files, rows); len(extra) > 2 {
-			t.Fatalf("%d files have no row", len(extra))
+			t.Fatalf("%d files have no row: %v\nnewest row %s\nfork writer log:\n%s", len(extra), extra, rows[len(rows)-1], dockerOut(t, "logs", container(t, project, "writer")))
 		}
 		if gap := missing(keys, rows); len(gap) > 0 {
 			t.Fatalf("%d Redis members have no row, e.g. %s", len(gap), gap[0])
