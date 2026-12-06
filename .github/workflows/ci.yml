@@ -33,6 +33,25 @@ jobs:
           mkdir -p bin
           go build -o bin/bort ./cmd/bort
 
+  fork-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Docker version
+        run: docker version --format '{{.Server.Version}}'
+
+      - name: fork tests against real Docker
+        env:
+          BORT_DOCKER_TESTS: "1"
+        run: go test ./internal/fork -run Integration -v -timeout 20m
+
   release-config:
     runs-on: ubuntu-latest
     steps:

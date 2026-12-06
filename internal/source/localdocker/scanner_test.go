@@ -439,3 +439,42 @@ func TestDetectPlatformPrefersCoolifyRegardlessOfLabelOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestScanSkipsForkContainers(t *testing.T) {
+	scanner := &Scanner{
+		Now: func() time.Time { return time.Unix(0, 0).UTC() },
+		runCommand: func(_ context.Context, args ...string) ([]byte, error) {
+			switch {
+			case args[0] == "info":
+				return []byte("engine-test\n"), nil
+			case args[0] == "ps":
+				return []byte("app\nfork\n"), nil
+			case args[0] == "inspect":
+				return []byte(`[
+					{"Id":"app","Name":"/shop-web-1","Image":"sha256:web","Config":{"Image":"web:1","Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"}},"State":{"Status":"running"},"Mounts":[{"Type":"volume","Name":"shop_uploads","Destination":"/uploads","RW":true}],"NetworkSettings":{"Ports":{},"Networks":{}}},
+					{"Id":"fork","Name":"/bort-fork-try-web-1","Image":"sha256:web","Config":{"Image":"sha256:web","Labels":{"com.docker.compose.project":"bort-fork-try","com.docker.compose.service":"web","bort.fork":"try"}},"State":{"Status":"running"},"Mounts":[{"Type":"volume","Name":"shop_uploads","Destination":"/uploads","RW":true}],"NetworkSettings":{"Ports":{},"Networks":{}}}
+				]`), nil
+			case args[0] == "image":
+				return []byte(`[]`), nil
+			case args[0] == "volume" && args[1] == "ls":
+				return []byte("shop_uploads\n"), nil
+			case args[0] == "volume" && args[1] == "inspect":
+				return []byte(`[{"Name":"shop_uploads","Driver":"local"}]`), nil
+			case args[0] == "network":
+				return []byte(""), nil
+			}
+			return nil, fmt.Errorf("unexpected docker args: %v", args)
+		},
+		measureCommand: func(context.Context, string) (int64, int64, error) { return 0, 0, nil },
+	}
+	m, err := scanner.Scan(context.Background(), source.ScanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Apps) != 1 || m.Apps[0].Name != "shop" {
+		t.Fatalf("a fork must not appear as an app: %+v", m.Apps)
+	}
+	if len(m.Volumes) != 1 || strings.Join(m.Volumes[0].UsedBy, ",") != "shop" {
+		t.Fatalf("a fork must not count as another user of a source volume: %+v", m.Volumes)
+	}
+}

@@ -296,6 +296,8 @@ Bort's safety model defaults to “look first.”
   rules, review, live apply, validation, acceptance, and recovery.
 - [Cleanup and purge](docs/cleanup-and-purge.md): safe Dokploy cleanup, source
   removal, manual steps, completion, and recovery from a partial failure.
+- [Forks](docs/forks.md): isolated copies of a running compose project for
+  agent tasks and experiments.
 - `bort help`: main migration commands.
 - `bort help --advanced`: setup, automation, and migration-file commands.
 
