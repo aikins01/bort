@@ -11,6 +11,7 @@ import (
 	"github.com/aikins01/bort/internal/source"
 	"github.com/aikins01/bort/internal/source/coolify"
 	"github.com/aikins01/bort/internal/source/coolifylocal"
+	"github.com/aikins01/bort/internal/source/dokploy"
 	"github.com/aikins01/bort/internal/source/localdocker"
 )
 
@@ -23,12 +24,14 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	var format string
 	var includeEnvValues bool
 	var coolifyURL string
+	var dokployURL string
 
-	fs.StringVar(&sourceName, "source", "docker", "source adapter to scan: docker, coolify, coolify-local")
+	fs.StringVar(&sourceName, "source", "docker", "source adapter to scan: docker, coolify, coolify-local, dokploy")
 	fs.StringVar(&outputPath, "output", "-", "output path, or - for stdout")
 	fs.StringVar(&format, "format", "json", "output format: json")
 	fs.BoolVar(&includeEnvValues, "include-env-values", false, "include environment variable values in the manifest")
 	fs.StringVar(&coolifyURL, "coolify-url", os.Getenv("BORT_COOLIFY_URL"), "Coolify base URL, or BORT_COOLIFY_URL")
+	fs.StringVar(&dokployURL, "dokploy-url", os.Getenv("BORT_DOKPLOY_URL"), "Dokploy base URL, or BORT_DOKPLOY_URL")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -43,6 +46,10 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		Coolify: source.CoolifyOptions{
 			BaseURL: coolifyURL,
 			Token:   os.Getenv("BORT_COOLIFY_TOKEN"),
+		},
+		Dokploy: source.DokployOptions{
+			BaseURL: dokployURL,
+			Token:   os.Getenv("BORT_DOKPLOY_TOKEN"),
 		},
 	}
 
@@ -83,7 +90,11 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 
 	if !includeEnvValues {
 		st := newStyler(stderr)
-		fmt.Fprintln(stderr, st.muted(fmt.Sprintf("note: env values were not captured (default). Re-run with --include-env-values, or use `%s` (no args) which captures by default.", bortCommand(""))))
+		if sourceName == "dokploy" {
+			fmt.Fprintln(stderr, st.muted("note: env values and raw Compose were not captured (default). Re-run this scan with --include-env-values to create a private import inventory."))
+		} else {
+			fmt.Fprintln(stderr, st.muted(fmt.Sprintf("note: env values were not captured (default). Re-run with --include-env-values, or use `%s` (no args) which captures by default.", bortCommand(""))))
+		}
 	}
 
 	return nil
@@ -97,6 +108,8 @@ func scannerFor(name string, opts source.ScanOptions) (source.Scanner, error) {
 		return coolify.NewScanner(opts.Coolify.BaseURL, opts.Coolify.Token)
 	case "coolify-local":
 		return coolifylocal.NewScanner(), nil
+	case "dokploy":
+		return dokploy.NewScanner(opts.Dokploy.BaseURL, opts.Dokploy.Token)
 	default:
 		return nil, fmt.Errorf("unsupported source %q", name)
 	}

@@ -65,6 +65,12 @@ func writePlanWithOptions(w io.Writer, m manifest.Manifest, opts planOptions) er
 	if opts.Target == "" {
 		opts.Target = "dokploy"
 	}
+	if opts.Target != "dokploy" && opts.Target != "coolify" {
+		return fmt.Errorf("unsupported target %q; use dokploy or coolify", opts.Target)
+	}
+	if m.Source.Platform == "dokploy" && opts.Target != "coolify" {
+		return fmt.Errorf("Dokploy source manifests require --target coolify")
+	}
 	apps := filteredPlanApps(m.Apps, opts)
 	if len(apps) == 0 && (opts.AppName != "" || opts.Role != "") {
 		return planFilterError(opts)
@@ -78,6 +84,9 @@ func writePlanWithOptions(w io.Writer, m manifest.Manifest, opts planOptions) er
 	}
 
 	fmt.Fprintf(w, "Migration plan: %s -> %s\n", m.Source.Platform, opts.Target)
+	if opts.Target == "coolify" {
+		fmt.Fprintln(w, "Discovery preview: Coolify live imports require a reviewed stateless bundle and same-host maintenance. Export and prepare the bundle to inspect import blockers.")
+	}
 	fmt.Fprintf(w, "Host: %s\n", planutil.Fallback(m.Source.Hostname, "unknown"))
 	fmt.Fprintf(w, "Apps: %d, routes: %d, volumes: %d, networks: %d\n", len(apps), routeCount, volumeCount, networkCount)
 	if opts.AppName != "" || opts.Role != "" {
@@ -98,6 +107,13 @@ func writePlanWithOptions(w io.Writer, m manifest.Manifest, opts planOptions) er
 		}
 		if project := app.Metadata["coolify.project"]; project != "" {
 			fmt.Fprintf(w, "  project: %s\n", project)
+		}
+		if app.Platform == "dokploy" {
+			fmt.Fprintf(w, "  source identity: %s\n", app.ID)
+			fmt.Fprintf(w, "  deployment mode: %s\n", planutil.Fallback(app.Metadata["dokploy.composeType"], app.Runtime))
+			if project := app.Metadata["dokploy.project"]; project != "" {
+				fmt.Fprintf(w, "  project: %s\n", project)
+			}
 		}
 		if app.BuildPack != "" {
 			fmt.Fprintf(w, "  build pack: %s\n", app.BuildPack)

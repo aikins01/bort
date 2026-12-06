@@ -274,6 +274,9 @@ func routesForApp(app preparer.AppPlan) []Route {
 		if _, ok := dokployHosts[domain.Host]; domain.Host != "" && ok {
 			targetRef = "dokploy.domain:" + domain.Host
 		}
+		if app.TargetResources != nil && app.TargetResources.Coolify != nil && domain.Host != "" {
+			targetRef = "coolify.domain:" + domain.Host
+		}
 		routes = append(routes, Route{
 			Host:        domain.Host,
 			ServiceName: domain.ServiceName,

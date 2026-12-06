@@ -3043,6 +3043,165 @@ func TestRunMigrateExcludesPlatformAppsFromGuidedSummary(t *testing.T) {
 	}
 }
 
+func TestReverseRunSelectedBySourceIDLoadsAndBlocksPartialHandoff(t *testing.T) {
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+	compose := &manifest.ComposeSource{Raw: "services:\n  web:\n    image: nginx:alpine\n"}
+	app := func(id, name string, routes []manifest.Route) manifest.App {
+		return manifest.App{ID: id, Name: name, Platform: "dokploy", Runtime: "compose", Compose: compose,
+			Metadata: map[string]string{"dokploy.composeType": "docker-compose"},
+			Services: []manifest.Service{{ID: name + "-container", Name: "web", Image: "nginx:alpine"}}, Routes: routes}
+	}
+	m := manifest.Manifest{Source: manifest.Source{Platform: "dokploy", DockerEngineID: "source-engine"}, Apps: []manifest.App{
+		app("dokploy:compose:web-id", "web", []manifest.Route{{Host: "web.example.com", ServiceName: "web", Port: "80"}}),
+		app("dokploy:compose:blog-id", "blog", []manifest.Route{{Host: "blog.example.com", ServiceName: "web", Port: "80"}}),
+	}}
+	bundleDir := filepath.Join(workDir, "bundle")
+	if _, err := exporter.Export(m, exporter.Options{OutputDir: bundleDir, IncludeEnvValues: true}); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := Run(context.Background(), []string{"migrate", "--bundle", bundleDir, "--target", "coolify", "--app", "dokploy:compose:web-id", "--run", "selected"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	run, err := loadMigrationRun(filepath.Join(workDir, ".bort", "runs", "selected"))
+	if err != nil {
+		t.Fatalf("a run selected by Dokploy source ID cannot be reloaded: %v", err)
+	}
+	if len(run.Prepare.Apps) != 1 || run.Prepare.Apps[0].Name != "web" {
+		t.Fatalf("wrong selection: %#v", run.Prepare.Apps)
+	}
+	// Source scans and their rescans export through exportRunSourceBundle; for a
+	// Coolify target it must keep the apps an --app run leaves behind.
+	scanned, err := exportRunSourceBundle(workDir, m, "dokploy:compose:web-id", "coolify")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if index, err := os.ReadFile(filepath.Join(scanned, "index.json")); err != nil || !strings.Contains(string(index), `"blog"`) {
+		t.Fatalf("source bundle dropped the apps left behind: %s, %v", index, err)
+	}
+	gated := false
+	for _, gate := range run.Prepare.Apps[0].Gates {
+		gated = gated || gate.Code == "route.coolify_partial_handoff"
+	}
+	if !gated || run.Prepare.Apps[0].Readiness != preparer.ReadinessBlocked {
+		t.Fatalf("live apply would stop dokploy-traefik while blog.example.com stays on Dokploy: %#v", run.Prepare.Apps[0].Gates)
+	}
+}
+
+func TestStatefulReverseMigrationRemainsBlockedAcrossConsumers(t *testing.T) {
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+	const dotenv = "EMPTY=\nMULTILINE=\"first\nsecret-continuation\"\n"
+	state := emptyBortState()
+	state.Apps["web"] = appStateData{Env: map[string]string{"EMPTY": "stale-forward-value"}}
+	if err := writeBortState(defaultStatePath(), state); err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := filepath.Join(workDir, "bundle")
+	m := manifest.Manifest{Source: manifest.Source{Platform: "dokploy", DockerEngineID: "source-engine"}, Apps: []manifest.App{{
+		ID: "dokploy:compose:app-id", Name: "web", Platform: "dokploy",
+		Metadata: map[string]string{"dokploy.composeType": "docker-compose", "dokploy.env": dotenv},
+		Compose:  &manifest.ComposeSource{Raw: "services:\n  web:\n    image: nginx:alpine\n"},
+		Services: []manifest.Service{{ID: "source-container", Name: "web", Image: "nginx:alpine", Mounts: []manifest.Mount{{Type: "volume", Name: "web-data", Target: "/data", RW: true}}}},
+		Routes:   []manifest.Route{{Host: "web.example.com", ServiceName: "web", Port: "80"}},
+	}}}
+	if _, err := exporter.Export(m, exporter.Options{OutputDir: bundleDir, IncludeEnvValues: true}); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	ctx := context.Background()
+	if err := Run(ctx, []string{"migrate", "--bundle", bundleDir, "--target", "coolify", "--run", "reverse"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(workDir, ".bort", "runs", "reverse")
+	run, err := loadMigrationRun(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Prepare.Target != "coolify" || run.Prepare.Apps[0].TargetResources.Coolify == nil {
+		t.Fatalf("wrong target: %#v", run.Prepare)
+	}
+	contents, err := os.ReadFile(filepath.Join(run.Run.BundleDir, "web", ".env"))
+	if err != nil || string(contents) != dotenv {
+		t.Fatalf("source dotenv changed: %q, %v", contents, err)
+	}
+	preview, err := json.Marshal(run.Prepare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(preview), "secret-continuation") {
+		t.Fatal("dotenv value leaked as a preview key")
+	}
+	for _, status := range []preparer.Status{run.Prepare.Status, run.Sync.Status, run.Cutover.Status, run.Rollback.Status, run.Commit.Status} {
+		if status != preparer.StatusRed {
+			t.Fatalf("import blocker lost downstream: %s", status)
+		}
+	}
+	if got := run.Cutover.Apps[0].Routes[0].TargetRef; got != "coolify.domain:web.example.com" {
+		t.Fatalf("wrong route destination: %s", got)
+	}
+	for _, command := range []string{"status", "next"} {
+		stdout.Reset()
+		if err := Run(ctx, []string{command, "--run", "reverse"}, &stdout, &stderr); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(stdout.String(), "stateless") || strings.Contains(stdout.String(), "run `bort migrate --live") {
+			t.Fatalf("unsafe next action: %s", stdout.String())
+		}
+	}
+	stdout.Reset()
+	if err := Run(ctx, []string{"migrate", "--live", "--run", "reverse"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "stateless only") {
+		t.Fatalf("expected explicit live refusal, got %v", err)
+	}
+	if err := validateRollbackApplyReady(run); err == nil {
+		t.Fatal("reverse rollback unexpectedly allowed")
+	}
+	run, err = loadMigrationRun(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(run.Applied.Steps) != 0 || len(run.Applied.Apps) != 0 {
+		t.Fatalf("dry run recorded mutations: %#v", run.Applied)
+	}
+
+	m.Apps[0].Services[0].Mounts = nil
+	bundleDir = filepath.Join(workDir, "stateless-bundle")
+	if _, err := exporter.Export(m, exporter.Options{OutputDir: bundleDir, IncludeEnvValues: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(ctx, []string{"migrate", "--bundle", bundleDir, "--target", "coolify", "--run", "stateless"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	runDir = filepath.Join(workDir, ".bort", "runs", "stateless")
+	run, err = loadMigrationRun(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decisions, _ := nextWizardDecisions(run)
+	if len(decisions) != 1 || decisions[0].Kind != "prepare" || decisions[0].Items[0].Code != "env.dokploy_dotenv_review" {
+		t.Fatalf("dotenv review must ask for confirmation, not new values: %#v", decisions)
+	}
+	if err := recordReviewDecision(run, decisions[0], time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	run, err = loadMigrationRun(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateLiveApplyReady(run); err != nil {
+		t.Fatalf("review did not clear stateless readiness: %v", err)
+	}
+	if err := validateLocalSourceEngineAttestation(run); err == nil || !strings.Contains(err.Error(), "imported bundle") {
+		t.Fatalf("review granted imported bundle local-scan authority: %v", err)
+	}
+	stdout.Reset()
+	writeAppFirstCockpitContext(ctx, &stdout, run)
+	if strings.Contains(stdout.String(), "migrate --live") || !strings.Contains(stdout.String(), "local Docker scan") {
+		t.Fatalf("imported bundle recommended live apply: %s", stdout.String())
+	}
+}
+
 func writeTestBundle(t *testing.T, bundleDir string, m manifest.Manifest) {
 	t.Helper()
 	if _, err := exporter.Export(m, exporter.Options{OutputDir: bundleDir}); err != nil {

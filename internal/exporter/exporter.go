@@ -39,15 +39,23 @@ type Summary struct {
 }
 
 type AppSummary struct {
-	Name             string        `json:"name"`
-	Directory        string        `json:"directory"`
-	Platform         string        `json:"platform,omitempty"`
-	Role             string        `json:"role,omitempty"`
-	ProjectGroup     *ProjectGroup `json:"projectGroup,omitempty"`
-	PrivateEnvValues bool          `json:"privateEnvValues,omitempty"`
-	ComposeSource    string        `json:"composeSource,omitempty"`
-	Routes           []string      `json:"routes,omitempty"`
-	Warnings         []string      `json:"warnings,omitempty"`
+	Name                 string        `json:"name"`
+	Directory            string        `json:"directory"`
+	Platform             string        `json:"platform,omitempty"`
+	SourceID             string        `json:"sourceId,omitempty"`
+	SourceRuntime        string        `json:"sourceRuntime,omitempty"`
+	SourceDeploymentMode string        `json:"sourceDeploymentMode,omitempty"`
+	SourceServerID       string        `json:"sourceServerId,omitempty"`
+	Role                 string        `json:"role,omitempty"`
+	ProjectGroup         *ProjectGroup `json:"projectGroup,omitempty"`
+	PrivateEnvValues     bool          `json:"privateEnvValues,omitempty"`
+	ComposeSource        string        `json:"composeSource,omitempty"`
+	Routes               []string      `json:"routes,omitempty"`
+	// LabelRouted reports that a Dokploy Compose resource may route itself
+	// with traefik labels, which do not appear in Routes: its Compose has
+	// them, or Bort could not read its Compose (Git-sourced or unparseable).
+	LabelRouted bool     `json:"labelRouted,omitempty"`
+	Warnings    []string `json:"warnings,omitempty"`
 }
 
 func (a AppSummary) EffectiveComposeSource() (string, error) {
@@ -113,15 +121,20 @@ func Export(m manifest.Manifest, opts Options) (Summary, error) {
 		}
 
 		summary.Apps = append(summary.Apps, AppSummary{
-			Name:             app.Name,
-			Directory:        filepath.ToSlash(dirName),
-			Platform:         app.Platform,
-			Role:             migrationRole(app),
-			ProjectGroup:     projectGroups[appKey(app)],
-			PrivateEnvValues: opts.IncludeEnvValues,
-			ComposeSource:    composeSource,
-			Routes:           routeHosts(app.Routes),
-			Warnings:         warnings,
+			Name:                 app.Name,
+			Directory:            filepath.ToSlash(dirName),
+			Platform:             app.Platform,
+			SourceID:             app.ID,
+			SourceRuntime:        app.Runtime,
+			SourceDeploymentMode: app.Metadata["dokploy.composeType"],
+			SourceServerID:       app.Metadata["dokploy.serverId"],
+			Role:                 migrationRole(app),
+			ProjectGroup:         projectGroups[appKey(app)],
+			PrivateEnvValues:     opts.IncludeEnvValues,
+			ComposeSource:        composeSource,
+			Routes:               routeHosts(app.Routes),
+			LabelRouted:          mayRouteWithLabels(app),
+			Warnings:             warnings,
 		})
 	}
 
@@ -134,6 +147,11 @@ func Export(m manifest.Manifest, opts Options) (Summary, error) {
 
 func exportApp(appDir string, app manifest.App, topology analyzer.Topology, opts Options) (string, []string, error) {
 	warnings := []string{}
+	if app.Platform == "dokploy" && !opts.IncludeEnvValues && app.Compose != nil {
+		app.Compose = nil
+		warnings = append(warnings, "omitted Dokploy Compose because it may contain inline secrets; export with --include-env-values to preserve it in the private bundle")
+		topology.RiskReasons = append(topology.RiskReasons, analyzer.RiskReason{Severity: analyzer.RiskWarn, Code: "dokploy.compose_redacted", Message: "the original Compose was omitted from this redacted export; private export is required for import planning"})
+	}
 	compose, composeSource, composeWarnings, serviceEnvFiles := composeForApp(app, opts.IncludeEnvValues)
 	topology.Routes = routesForCompose(topology.Routes, topology.SourceServices, composeSource, compose)
 	warnings = append(warnings, composeWarnings...)
@@ -154,6 +172,11 @@ func exportApp(appDir string, app manifest.App, topology analyzer.Topology, opts
 	if opts.IncludeEnvValues {
 		if len(appEnvironment) > 0 {
 			files[".env"] = []byte(envExample(appEnvironment, true))
+		}
+		// Dokploy writes the .env only when createEnvFile is on; without it the
+		// source's Compose interpolated none of these values.
+		if raw, captured := app.Metadata["dokploy.env"]; app.Platform == "dokploy" && captured && app.Metadata["dokploy.createEnvFile"] != "false" {
+			files[".env"] = []byte(raw)
 		}
 		for _, envFile := range serviceEnvFiles {
 			files[envFile.Name] = []byte(envExample(envFile.Vars, true))
@@ -260,7 +283,7 @@ func composeForApp(app manifest.App, includePrivateValues bool) (string, string,
 		if strings.TrimSpace(app.Compose.Raw) != "" {
 			compose, sanitized := sanitizeRawComposeForDokploy(app.Compose.Raw)
 			if sanitized {
-				warnings = append(warnings, "removed source platform labels/env from compose before writing Dokploy bundle")
+				warnings = append(warnings, "removed source platform labels/env from compose before writing migration bundle")
 			}
 			if names := composeCoolifyServiceMagicEnvNames(compose); len(names) > 0 {
 				warnings = append(warnings, "preserved Coolify service magic env vars in raw compose for review: "+strings.Join(names, ", "))
@@ -482,6 +505,51 @@ func sanitizeComposeServiceEnvironment(service *yaml.Node) bool {
 	return changed
 }
 
+func mayRouteWithLabels(app manifest.App) bool {
+	if app.Platform != "dokploy" || app.Runtime != "compose" {
+		return false
+	}
+	if app.Compose == nil || strings.TrimSpace(app.Compose.Raw) == "" {
+		return true
+	}
+	type labelled struct {
+		Labels any `yaml:"labels"`
+	}
+	var document struct {
+		Services map[string]struct {
+			Labels any      `yaml:"labels"`
+			Deploy labelled `yaml:"deploy"`
+		} `yaml:"services"`
+	}
+	if yaml.Unmarshal([]byte(app.Compose.Raw), &document) != nil {
+		return true
+	}
+	for _, service := range document.Services {
+		if hasTraefikLabel(service.Labels) || hasTraefikLabel(service.Deploy.Labels) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTraefikLabel(labels any) bool {
+	switch labels := labels.(type) {
+	case map[string]any:
+		for key := range labels {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "traefik.") {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range labels {
+			if text, ok := item.(string); ok && strings.HasPrefix(strings.ToLower(labelKey(text)), "traefik.") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func labelKey(value string) string {
 	key, _, _ := strings.Cut(strings.TrimSpace(value), "=")
 	return strings.TrimSpace(key)
@@ -668,7 +736,11 @@ func report(app manifest.App, routes []manifest.Route, warnings []string) string
 		if app.Git.Provider != "" {
 			builder.WriteString(fmt.Sprintf("provider: `%s`\n\n", app.Git.Provider))
 		}
-		builder.WriteString("Bort does not copy Coolify GitHub App, deploy-key, or webhook credentials into Dokploy. The migration bundle deploys the current raw compose/image snapshot; connect the repository in Dokploy after cutover if you want future Git deploys.\n\n")
+		if app.Platform == "dokploy" {
+			builder.WriteString("This bundle is an import preview. Git credentials and deployment automation are not transferred to Coolify.\n\n")
+		} else {
+			builder.WriteString("Bort does not copy Coolify GitHub App, deploy-key, or webhook credentials into Dokploy. The migration bundle deploys the current raw compose/image snapshot; connect the repository in Dokploy after cutover if you want future Git deploys.\n\n")
+		}
 	}
 
 	builder.WriteString("## routes\n\n")
@@ -719,6 +791,12 @@ func runbook(app manifest.App, topology analyzer.Topology, warnings []string) st
 	var builder strings.Builder
 	builder.WriteString("# migration runbook\n\n")
 	builder.WriteString(fmt.Sprintf("app: `%s`\n\n", app.Name))
+	if app.Platform == "dokploy" {
+		builder.WriteString("Dokploy to Coolify supports stateless same-host maintenance. Leave source workloads and proxies running during planning.\n\n")
+		builder.WriteString("Review `compose.yaml`, `topology.json`, and `migration-report.md`, then run `bort prepare --bundle <bundle-directory> --target coolify` from the workspace to inspect import blockers. Use the directory containing `index.json`, not this app's subdirectory.\n\n")
+		builder.WriteString("Export creates no target resources. Live apply requires a reviewed run, an explicit Coolify destination, and an operator-paused Dokploy controller. Stateful apps and volume transfer remain blocked. Generated Compose is an inventory aid; live imports require the original Compose definition.\n")
+		return builder.String()
+	}
 	builder.WriteString(fmt.Sprintf("role: `%s`\n\n", planutil.Fallback(app.Metadata["migrationRole"], "unknown")))
 	builder.WriteString(fmt.Sprintf("runtime: `%s`\n\n", planutil.Fallback(app.Runtime, "unknown")))
 
@@ -922,6 +1000,10 @@ func projectGroupsForApps(m manifest.Manifest, apps []manifest.App) map[string]*
 	for _, app := range apps {
 		name := app.Name
 		source := "app"
+		if app.Platform == "dokploy" && app.Metadata["dokploy.project"] != "" {
+			groups[appKey(app)] = &ProjectGroup{Name: app.Metadata["dokploy.project"], Environment: app.Metadata["dokploy.environment"], Source: "dokploy"}
+			continue
+		}
 		if owner := owners[appKey(app)]; owner != "" {
 			name = owner
 			source = "detected-link"

@@ -130,7 +130,7 @@ func filterPrepareResult(path string, result preparer.Result, appName string) (p
 
 	apps := []preparer.AppPlan{}
 	for _, app := range result.Apps {
-		if planfile.MatchApp(app.Name, app.Directory, appName) {
+		if planfile.MatchApp(app.Name, app.Directory, appName) || (app.SourceID != "" && app.SourceID == appName) {
 			apps = append(apps, app)
 		}
 	}

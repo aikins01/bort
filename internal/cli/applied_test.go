@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"github.com/aikins01/bort/internal/gateway"
 	"github.com/aikins01/bort/internal/preparer"
 	syncplan "github.com/aikins01/bort/internal/sync"
+	"github.com/aikins01/bort/internal/target/coolify"
 	"github.com/aikins01/bort/internal/target/dokploy"
 )
 
@@ -580,6 +582,77 @@ func TestLegacyFirstProjectCreationRequiresKnownOutcome(t *testing.T) {
 		if err := validateApplyResumeAuthority(applied); (err != nil) != tc.wantError {
 			t.Fatalf("status=%s ambiguity=%v want refusal=%t, got %v", tc.status, tc.ambiguous, tc.wantError, err)
 		}
+	}
+}
+
+func TestInterruptedCoolifyRouteProbeKeepsRecoveryAvailable(t *testing.T) {
+	plan := coolify.PlanFromArtifacts(preparer.Result{Apps: []preparer.AppPlan{{
+		Name: "web", Resources: preparer.ResourceSpecs{Domains: []preparer.DomainResource{{Host: "web.example.com"}}},
+	}}}, gateway.Result{})
+	probe := plan.Steps[len(plan.Steps)-1]
+	applied := runApplied{APIVersion: appliedAPIVersion, RecoveryProtocol: appliedRecoveryProtocol, PlanVersion: appliedPlanCurrent}
+	for index, step := range plan.Steps {
+		applied.Steps = append(applied.Steps, appliedStep{Index: index, Kind: string(step.Kind), App: step.App, Ref: step.Ref, Status: string(dokploy.StepStatusOK)})
+	}
+	applied.Steps[len(applied.Steps)-1].Status = string(dokploy.StepStatusStarted)
+	if err := validateApplyResumeAuthority(applied); err != nil {
+		t.Fatalf("a process killed during the %s probe left the run unrecoverable: %v", probe.Kind, err)
+	}
+}
+
+func TestCoolifyRollbackUndoRestartsOnlyDeployedTargets(t *testing.T) {
+	targets := map[string]dokploy.TargetIdentity{"web": {ComposeID: "web-uuid"}, "api": {ComposeID: "api-uuid"}}
+	applied := runApplied{Steps: []appliedStep{
+		{Index: 0, Kind: string(dokploy.StepCreateService), App: "web", Status: string(dokploy.StepStatusOK)},
+		{Index: 1, Kind: string(dokploy.StepPushImage), App: "web", Status: string(dokploy.StepStatusOK)},
+		{Index: 2, Kind: string(dokploy.StepCreateService), App: "api", Status: string(dokploy.StepStatusOK)},
+		{Index: 3, Kind: string(dokploy.StepPauseSource), App: "api", Status: string(dokploy.StepStatusError)},
+	}}
+	deployed := deployedCoolifyTargets(applied, targets)
+	if len(deployed) != 1 || deployed["web"].ComposeID != "web-uuid" {
+		t.Fatalf("undo would deploy a target for the first time while its source runs: %#v", deployed)
+	}
+}
+
+func TestCoolifyRollbackTrustsLedgerBeforeRouteHandoff(t *testing.T) {
+	// An environment mismatch rolls back before the routes move; both proxies
+	// may be running then, and rollback must not ask Docker who serves.
+	beforeHandoff := runApplied{Steps: []appliedStep{
+		{Index: 0, Kind: string(dokploy.StepPauseSource), App: "web", Status: string(dokploy.StepStatusOK)},
+		{Index: 1, Kind: string(coolify.StepVerifyTarget), App: "web", Status: string(dokploy.StepStatusError)},
+	}}
+	if coolifyHandoffAttempted(beforeHandoff) {
+		t.Fatal("rollback before the handoff would depend on proxy state")
+	}
+	started := runApplied{Steps: append(beforeHandoff.Steps, appliedStep{Index: 2, Kind: string(dokploy.StepStopDokployProxy), Status: string(dokploy.StepStatusStarted)})}
+	if !coolifyHandoffAttempted(started) {
+		t.Fatal("an interrupted handoff was treated as never started")
+	}
+}
+
+func TestCoolifyRollbackUndoFollowsWhoServes(t *testing.T) {
+	dir := t.TempDir()
+	started := time.Now().UTC()
+	run := migrationRun{APIVersion: runAPIVersion, DryRun: true, Name: "reverse", RunDir: dir, RollbackStartedAt: &started}
+	if err := writeJSONArtifact(filepath.Join(dir, "run.json"), run); err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("source web did not resume")
+	// Before Coolify serves, the undo must leave the sources running: a nil
+	// client panics if it tries to restart the targets.
+	idle := coolifyRollbackUndo{migration: run, targets: map[string]dokploy.TargetIdentity{"web": {ComposeID: "web-uuid"}}, resumed: []string{"web"}, retry: "bort rollback --live"}
+	if err := idle.run(context.Background(), cause); !errors.Is(err, cause) || !strings.Contains(err.Error(), "keep running and the Coolify targets stay stopped") {
+		t.Fatalf("undo before Coolify serves: %v", err)
+	}
+	if current, err := readRunMetadata(filepath.Join(dir, "run.json")); err != nil || current.RollbackStartedAt == nil {
+		t.Fatalf("unfinished rollback marker cleared: %#v, %v", current.RollbackStartedAt, err)
+	}
+	serving := coolifyRollbackUndo{migration: run, coolifyServing: true, retry: "bort rollback --live"}
+	if err := serving.run(context.Background(), cause); !errors.Is(err, cause) || !strings.Contains(err.Error(), "still serves from Coolify") {
+		t.Fatalf("undo while Coolify serves: %v", err)
+	}
+	if current, err := readRunMetadata(filepath.Join(dir, "run.json")); err != nil || current.RollbackStartedAt != nil {
+		t.Fatalf("undone rollback still blocks acceptance: %#v, %v", current.RollbackStartedAt, err)
 	}
 }
 

@@ -609,3 +609,34 @@ func TestApplyStopSourceAppRefusesStaleContainerID(t *testing.T) {
 		t.Fatalf("stale identity stopped a replacement container, calls=%v", runner.outputArgs)
 	}
 }
+
+func TestCoolifyProxyServingReadsOnlyRunningState(t *testing.T) {
+	proxy := func(name string, running bool) dockerContainer {
+		container := dockerContainer{ID: name + "-id", Name: name}
+		container.State.Running = running
+		container.HostConfig.RestartPolicy.Name = "no"
+		return container
+	}
+	for _, tc := range []struct {
+		name       string
+		containers map[string]dockerContainer
+		failAt     map[string]int
+		serving    bool
+		wantErr    bool
+	}{
+		{name: "coolify routes despite restart=no", containers: map[string]dockerContainer{coolifyProxyContainer: proxy(coolifyProxyContainer, true), dokployProxyContainer: proxy(dokployProxyContainer, false)}, serving: true},
+		{name: "dokploy routes", containers: map[string]dockerContainer{coolifyProxyContainer: proxy(coolifyProxyContainer, false), dokployProxyContainer: proxy(dokployProxyContainer, true)}},
+		{name: "coolify proxy missing", containers: map[string]dockerContainer{dokployProxyContainer: proxy(dokployProxyContainer, true)}},
+		{name: "neither running", containers: map[string]dockerContainer{coolifyProxyContainer: proxy(coolifyProxyContainer, false), dokployProxyContainer: proxy(dokployProxyContainer, false)}},
+		{name: "both running", containers: map[string]dockerContainer{coolifyProxyContainer: proxy(coolifyProxyContainer, true), dokployProxyContainer: proxy(dokployProxyContainer, true)}, wantErr: true},
+		{name: "inspect fails", containers: map[string]dockerContainer{coolifyProxyContainer: proxy(coolifyProxyContainer, true), dokployProxyContainer: proxy(dokployProxyContainer, false)}, failAt: map[string]int{"inspect --type container " + dokployProxyContainer: 1}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &Client{Docker: &proxyStateRunner{containers: tc.containers, failAt: tc.failAt}}
+			serving, err := client.CoolifyProxyServing(context.Background())
+			if (err != nil) != tc.wantErr || serving != tc.serving {
+				t.Fatalf("serving=%t err=%v, want serving=%t error=%t", serving, err, tc.serving, tc.wantErr)
+			}
+		})
+	}
+}

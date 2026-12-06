@@ -193,6 +193,9 @@ func applyRollbackFromArgs(ctx context.Context, runRef, confirm string, stderr i
 	if err != nil {
 		return err
 	}
+	if run.Run.Target == "coolify" {
+		return finishCoolifyMigrationLocked(ctx, run, true, confirm, stderr)
+	}
 	if run.Run.RolledBackAt != nil {
 		if run.Run.ResolvedAuthority == dokployTrafficSource && run.Run.AuthorityFinalizedAt == nil {
 			if err := releaseRecoveredAuthorityStagingVolumePins(ctx, run, false); err != nil {

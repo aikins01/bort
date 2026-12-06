@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aikins01/bort/internal/target/coolify"
 	"github.com/aikins01/bort/internal/target/dokploy"
 )
 
@@ -29,17 +30,18 @@ const (
 // step the live applier walks through so a partial run can be inspected and
 // safely retried.
 type runApplied struct {
-	APIVersion       string                `json:"apiVersion"`
-	RunName          string                `json:"runName"`
-	BundleDir        string                `json:"bundleDir,omitempty"`
-	Target           string                `json:"target,omitempty"`
-	TargetOrigin     string                `json:"targetOrigin,omitempty"`
-	UpdatedAt        time.Time             `json:"updatedAt"`
-	SucceededAt      *time.Time            `json:"succeededAt,omitempty"`
-	RecoveryProtocol string                `json:"recoveryProtocol,omitempty"`
-	PlanVersion      string                `json:"planVersion,omitempty"`
-	Steps            []appliedStep         `json:"steps,omitempty"`
-	Apps             map[string]appliedApp `json:"apps,omitempty"`
+	APIVersion         string                `json:"apiVersion"`
+	RunName            string                `json:"runName"`
+	BundleDir          string                `json:"bundleDir,omitempty"`
+	Target             string                `json:"target,omitempty"`
+	TargetOrigin       string                `json:"targetOrigin,omitempty"`
+	UpdatedAt          time.Time             `json:"updatedAt"`
+	SucceededAt        *time.Time            `json:"succeededAt,omitempty"`
+	RecoveryProtocol   string                `json:"recoveryProtocol,omitempty"`
+	PlanVersion        string                `json:"planVersion,omitempty"`
+	Steps              []appliedStep         `json:"steps,omitempty"`
+	Apps               map[string]appliedApp `json:"apps,omitempty"`
+	CoolifyDestination *coolify.Destination  `json:"coolifyDestination,omitempty"`
 }
 
 type appliedStep struct {
@@ -307,6 +309,31 @@ func (l *appliedLedger) BindTargetOrigin(origin string) error {
 	return nil
 }
 
+func (l *appliedLedger) BindCoolifyDestination(destination coolify.Destination) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.err != nil {
+		return l.err
+	}
+	if l.state.CoolifyDestination != nil {
+		if *l.state.CoolifyDestination != destination {
+			return fmt.Errorf("migration run is bound to a different Coolify destination; restore its original target selection")
+		}
+		return nil
+	}
+	if appliedHasHistory(l.state) {
+		return fmt.Errorf("migration run has target mutations without a recorded Coolify destination; recover it manually")
+	}
+	next := l.state
+	next.CoolifyDestination = &destination
+	if err := l.persist(l.path, next); err != nil {
+		l.err = err
+		return err
+	}
+	l.state = next
+	return nil
+}
+
 func (l *appliedLedger) ValidateTargetOrigin(origin string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -380,6 +407,9 @@ func appliedPlanVersion(applied runApplied) string {
 }
 
 func livePlanForApplied(run loadedMigrationRun, applied runApplied) dokploy.Plan {
+	if run.Run.Target == "coolify" {
+		return coolify.PlanFromArtifacts(run.Prepare, run.Cutover)
+	}
 	switch appliedPlanVersion(applied) {
 	case appliedPlanV1Alpha1:
 		return dokploy.LegacyPlanFromArtifactsV1Alpha1(run.Prepare, run.Sync, run.Cutover)

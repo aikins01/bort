@@ -930,14 +930,23 @@ func riskReasons(app manifest.App, analysis AppAnalysis) []RiskReason {
 
 	if control := sourceControl(app); control != nil {
 		message := fmt.Sprintf("git source %s detected; Bort deploys a raw compose/image snapshot and does not copy Coolify source credentials", planutil.Fallback(control.Repository, control.Provider))
-		reasons = append(reasons, RiskReason{Severity: RiskInfo, Code: "source_control.connect_dokploy", Message: message})
+		code := "source_control.connect_dokploy"
+		if app.Platform == "dokploy" {
+			message = fmt.Sprintf("git source %s detected; Coolify import planning does not transfer Git credentials or deployment automation", planutil.Fallback(control.Repository, control.Provider))
+			code = "source_control.connect_coolify"
+		}
+		reasons = append(reasons, RiskReason{Severity: RiskInfo, Code: code, Message: message})
 	}
 
 	for _, requirement := range analysis.ExternalRequirements {
 		reasons = append(reasons, RiskReason{Severity: RiskInfo, Code: "external." + requirement.Kind, Message: fmt.Sprintf("%s settings inferred from env names: %s", requirement.Kind, strings.Join(requirement.Evidence, ", "))})
 	}
 	for _, link := range analysis.LinkedResources {
-		reasons = append(reasons, RiskReason{Severity: RiskInfo, Code: "linked_resource." + link.Kind, Message: fmt.Sprintf("%s settings may use Coolify app %s", link.Kind, link.App)})
+		platform := "Coolify"
+		if app.Platform == "dokploy" {
+			platform = "Dokploy"
+		}
+		reasons = append(reasons, RiskReason{Severity: RiskInfo, Code: "linked_resource." + link.Kind, Message: fmt.Sprintf("%s settings may use %s app %s", link.Kind, platform, link.App)})
 	}
 
 	for _, store := range analysis.DataStores {
@@ -964,13 +973,21 @@ func riskReasons(app manifest.App, analysis AppAnalysis) []RiskReason {
 		reasons = append(reasons, RiskReason{Severity: RiskWarn, Code: "state.named_volumes", Message: fmt.Sprintf("%d named volume mount(s) require target volume creation and data sync", namedVolumeMounts)})
 	}
 	if bindMounts > 0 {
-		reasons = append(reasons, RiskReason{Severity: RiskInfo, Code: "state.bind_mounts", Message: fmt.Sprintf("%d VPS file/folder mount(s) will be preserved on this VPS", bindMounts)})
+		message := fmt.Sprintf("%d VPS file/folder mount(s) will be preserved on this VPS", bindMounts)
+		if app.Platform == "dokploy" {
+			message = fmt.Sprintf("%d VPS file/folder mount(s) need review; reverse migration does not transfer bind mounts", bindMounts)
+		}
+		reasons = append(reasons, RiskReason{Severity: RiskInfo, Code: "state.bind_mounts", Message: message})
 	}
 	if count := redactedEnvCount(app); count > 0 {
-		reasons = append(reasons, RiskReason{Severity: RiskWarn, Code: "env.values_redacted", Message: fmt.Sprintf("%d env value(s) not captured by scan; run `bort` (default flow captures values) or fill via `bort env <app> KEY=value`", count)})
+		message := fmt.Sprintf("%d env value(s) not captured by scan; run `bort` (default flow captures values) or fill via `bort env <app> KEY=value`", count)
+		if app.Platform == "dokploy" {
+			message = fmt.Sprintf("%d env value(s) not captured; repeat the Dokploy scan and export with --include-env-values for a private import preview", count)
+		}
+		reasons = append(reasons, RiskReason{Severity: RiskWarn, Code: "env.values_redacted", Message: message})
 	}
 	if names := coolifyServiceMagicEnvNames(app); len(names) > 0 {
-		reasons = append(reasons, RiskReason{Severity: RiskInfo, Code: "env.coolify_service_magic", Message: fmt.Sprintf("Coolify service magic env vars detected; review preserved values in Dokploy: %s", strings.Join(names, ", "))})
+		reasons = append(reasons, RiskReason{Severity: RiskInfo, Code: "env.coolify_service_magic", Message: fmt.Sprintf("Coolify service magic env vars detected; review preserved values on the target: %s", strings.Join(names, ", "))})
 	}
 	for _, warning := range app.Warnings {
 		reasons = append(reasons, RiskReason{Severity: RiskWarn, Code: warning.Code, Message: warning.Message})

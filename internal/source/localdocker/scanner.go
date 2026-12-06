@@ -22,6 +22,9 @@ import (
 type Scanner struct {
 	DockerPath string
 	Now        func() time.Time
+	// DokployInventory includes Dokploy containers as evidence for the API
+	// scanner; when false, as forward migration uses it, they are excluded.
+	DokployInventory bool
 	// Host, when set, is the Docker endpoint fork commands resolved from the
 	// user's context. Empty keeps the strict local socket migration uses.
 	Host           string
@@ -72,7 +75,7 @@ func (s *Scanner) Scan(ctx context.Context, opts source.ScanOptions) (manifest.M
 	volumeUsers := map[string]map[string]struct{}{}
 	appsByKey := map[string]*manifest.App{}
 	for _, container := range containers {
-		if isDokployTargetContainer(container) {
+		if !s.DokployInventory && isDokployTargetContainer(container) {
 			continue
 		}
 		if container.Labels()["bort.fork"] != "" {

@@ -398,6 +398,22 @@ func TestScanIgnoresDokployTargetComposeStacks(t *testing.T) {
 	if len(m.Apps) != 2 || !appNames["source-api"] || !appNames["dokploy-backup"] {
 		t.Fatalf("expected source app and unrelated dokploy-prefix backup, got %+v", m.Apps)
 	}
+	scanner.DokployInventory = true
+	inventory, err := scanner.Scan(context.Background(), source.ScanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	serviceCount := 0
+	for _, app := range inventory.Apps {
+		serviceCount += len(app.Services)
+		if app.Name == "compose-noisy" {
+			found = true
+		}
+	}
+	if !found || serviceCount != 9 {
+		t.Fatalf("explicit Dokploy inventory must retain Docker evidence: %+v", inventory.Apps)
+	}
 }
 
 func inspectContainersJSON(t *testing.T, ids []string) []byte {

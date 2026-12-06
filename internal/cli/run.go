@@ -26,6 +26,7 @@ import (
 	rollbackplan "github.com/aikins01/bort/internal/rollback"
 	"github.com/aikins01/bort/internal/source/localdocker"
 	syncplan "github.com/aikins01/bort/internal/sync"
+	"github.com/aikins01/bort/internal/target/coolify"
 	"github.com/aikins01/bort/internal/target/dokploy"
 )
 
@@ -207,9 +208,9 @@ func runMigrate(ctx context.Context, args []string, stdout, stderr io.Writer) er
 
 	fs.StringVar(&bundleDir, "bundle", "bort-bundle", "migration bundle directory")
 	fs.StringVar(&target, "target", "dokploy", "target platform")
-	fs.StringVar(&appName, "app", "", "optional app name to include in the run")
+	fs.StringVar(&appName, "app", "", "optional app name (or Dokploy source ID) to include in the run")
 	fs.StringVar(&runRef, "run", "", "run name under .bort/runs, or a run directory path")
-	fs.StringVar(&sourceName, "source", "", "scan a source directly: docker, coolify, coolify-local, or manifest")
+	fs.StringVar(&sourceName, "source", "", "scan a source directly: docker, coolify, coolify-local, dokploy, or manifest")
 	fs.StringVar(&manifestPath, "manifest", "", "existing manifest path (implies --source manifest)")
 	fs.BoolVar(&live, "live", false, "execute against the target platform (default dry-run only)")
 	fs.IntVar(&observationWindowSeconds, "observation-window", gateway.DefaultObservationWindowSeconds, "observation window in seconds")
@@ -232,12 +233,15 @@ func runMigrate(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if strings.TrimSpace(manifestPath) != "" && strings.TrimSpace(sourceName) == "" {
 		sourceName = "manifest"
 	}
+	if sourceName == "dokploy" && target != "coolify" {
+		return fmt.Errorf("--source dokploy requires --target coolify")
+	}
 	if strings.TrimSpace(sourceName) != "" {
 		if bundleFlagSet {
 			return fmt.Errorf("migrate accepts either --source/--manifest or --bundle, not both")
 		}
-		if appName != "" {
-			return fmt.Errorf("--app is only supported with --bundle; source scans create a complete run")
+		if appName != "" && sourceName != "dokploy" {
+			return fmt.Errorf("--app with a source scan is only supported for --source dokploy; use --bundle to select one app from other sources")
 		}
 		if live {
 			return fmt.Errorf("--live cannot create a run from --source; run the dry-run command first, review it with `%s`, then apply", bortCommand(""))
@@ -256,6 +260,7 @@ func runMigrate(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			Target:       target,
 			RunName:      runRef,
 			ManifestPath: manifestPath,
+			AppName:      appName,
 		}, observationWindowSeconds, rollbackWindowSeconds)
 		if err != nil {
 			rerunArgs := []string{"migrate"}
@@ -409,6 +414,11 @@ func refreshMigrationRunSafelyLocked(runRef string) (loadedMigrationRun, error) 
 }
 
 func validateLiveApplyReady(run loadedMigrationRun) error {
+	if run.Run.Target == "coolify" {
+		if err := coolify.ValidateStateless(run.Prepare); err != nil {
+			return err
+		}
+	}
 	if run.Run.RolledBackAt != nil {
 		return fmt.Errorf("live apply refused: run %q was rolled back; start a fresh migration run to migrate again", run.Run.Name)
 	}
@@ -783,6 +793,9 @@ func attachLiveMigrationRun(ctx context.Context, run loadedMigrationRun, stderr 
 }
 
 func applyLiveMigrationLocked(ctx context.Context, run loadedMigrationRun, stderr io.Writer, onProgress func(dokploy.StepProgress)) error {
+	if run.Run.Target == "coolify" {
+		return applyCoolifyMigrationLocked(ctx, run, stderr, onProgress)
+	}
 	if run.Run.Target != "dokploy" {
 		return fmt.Errorf("--live is only supported for target dokploy, got %q", run.Run.Target)
 	}
@@ -1051,7 +1064,7 @@ func validateLocalSourceEngineAttestation(run loadedMigrationRun) error {
 		recovery = "this run already started live execution and cannot be refreshed; verify and recover or retire its reviewed sources manually"
 	}
 	switch strings.ToLower(strings.TrimSpace(run.Run.Source)) {
-	case "docker", "local-docker", "coolify-local":
+	case "docker", "local-docker", "coolify-local", "dokploy":
 	case "manifest":
 		return fmt.Errorf("run was created from an imported manifest, not a local Docker scan; %s", recovery)
 	case "":
@@ -1061,7 +1074,7 @@ func validateLocalSourceEngineAttestation(run loadedMigrationRun) error {
 	}
 	source := strings.ToLower(strings.TrimSpace(run.Prepare.Source))
 	switch source {
-	case "docker", "coolify-local", "coolify-local-traefik", "coolify-local-caddy":
+	case "docker", "coolify-local", "coolify-local-traefik", "coolify-local-caddy", "dokploy":
 	default:
 		return fmt.Errorf("run source %q is not a locally attested Docker scan; %s", run.Prepare.Source, recovery)
 	}
@@ -1886,8 +1899,10 @@ func createMigrationRunLocked(opts migrationRunOptions, runDir, runName string, 
 	if err != nil {
 		return loadedMigrationRun{}, err
 	}
-	if _, err := applyStateEnvToBundle(state, bundleDir); err != nil {
-		return loadedMigrationRun{}, err
+	if opts.Target != "coolify" {
+		if _, err := applyStateEnvToBundle(state, bundleDir); err != nil {
+			return loadedMigrationRun{}, err
+		}
 	}
 	bundleDigest, err := digestMigrationBundle(bundleDir)
 	if err != nil {
@@ -1898,7 +1913,36 @@ func createMigrationRunLocked(opts migrationRunOptions, runDir, runName string, 
 	if err != nil {
 		return loadedMigrationRun{}, err
 	}
-	applyStateOverridesToPrepare(state, &preparePlan)
+	if opts.Target != "coolify" {
+		applyStateOverridesToPrepare(state, &preparePlan)
+	}
+	if opts.Source == "dokploy" && opts.Target == "coolify" && coolify.ValidateStateless(preparePlan) == nil {
+		_, files, err := captureMigrationBundle(bundleDir)
+		if err != nil {
+			return loadedMigrationRun{}, err
+		}
+		engine, err := coolify.NewSourceFencer()
+		if err != nil {
+			return loadedMigrationRun{}, err
+		}
+		for i, app := range preparePlan.Apps {
+			if strings.EqualFold(app.Role, "platform") {
+				continue
+			}
+			rendered, err := coolify.RenderCompose(context.Background(), dokploy.Plan{Prepare: preparePlan, BundleFiles: files}, app)
+			if err != nil {
+				return loadedMigrationRun{}, err
+			}
+			excluded, err := engine.VerifyEnvironment(context.Background(), app, rendered, "", true)
+			if err != nil {
+				return loadedMigrationRun{}, err
+			}
+			preparePlan.Apps[i].Actions = append(preparePlan.Apps[i].Actions, preparer.Action{
+				Severity: preparer.SeverityInfo, Kind: "environment-parity",
+				Message: "source runtime matches resolved target environment; excluded variables: " + environmentExclusions(excluded),
+			})
+		}
+	}
 	syncResult := syncplan.PlanFromPrepare(preparePlan)
 	cutoverResult, err := gateway.PlanFromPrepareAndSync(preparePlan, syncResult, opts.ObservationWindowSeconds, opts.RollbackWindowSeconds)
 	if err != nil {
@@ -2162,6 +2206,10 @@ func loadMigrationRun(runRef string) (loadedMigrationRun, error) {
 	if err != nil {
 		return loadedMigrationRun{}, err
 	}
+	if len(preparePlan.Apps) == 1 && preparePlan.Apps[0].SourceID != "" && preparePlan.Apps[0].SourceID == expect.AppName {
+		// A Dokploy source ID selected the app; the derived plans know it by directory.
+		expect.AppName = preparePlan.Apps[0].Directory
+	}
 	syncResult, err := readSyncArtifact(runArtifactPath(runDir, run.Artifacts.Sync), expect)
 	if err != nil {
 		return loadedMigrationRun{}, err
@@ -2322,6 +2370,9 @@ func nextSafeStepContextWithSourceProbe(ctx context.Context, run loadedMigration
 			}
 			return runNextStep{Action: fmt.Sprintf("run `%s` to finish releasing commit host ownership", runScopedCommand(run, "commit --apply")), Reason: "commit is recorded, but its durable target-authority owner is not released"}
 		}
+	}
+	if run.Run.Target == "coolify" {
+		return nextCoolifyStep(run)
 	}
 	if run.Run.PurgedAt != nil {
 		return runNextStep{Action: "migration complete", Reason: "selected source leftovers were purged after target acceptance"}
@@ -2889,6 +2940,8 @@ func decisionKindForGate(gate runGateSummary) string {
 		}
 	}
 	switch {
+	case code == "env.dokploy_dotenv_review":
+		return "prepare"
 	case strings.HasPrefix(code, "env."):
 		return "environment"
 	case strings.HasPrefix(code, "external_requirement."):
@@ -3493,6 +3546,12 @@ func markRunRollbackStartedLocked(run migrationRun) error {
 		if current.RollbackStartedAt == nil {
 			current.RollbackStartedAt = &now
 		}
+	})
+}
+
+func clearRunRollbackStartedLocked(run migrationRun) error {
+	return updateRunLifecycleLocked(run, func(current *migrationRun, _ time.Time) {
+		current.RollbackStartedAt = nil
 	})
 }
 

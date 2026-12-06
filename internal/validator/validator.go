@@ -77,7 +77,7 @@ func Validate(ctx context.Context, opts Options) (Result, error) {
 
 	result := Result{BundleDir: opts.BundleDir, Status: StatusGreen}
 	for _, app := range index.Apps {
-		if opts.AppName != "" && app.Name != opts.AppName && app.Directory != opts.AppName && planutil.Slug(app.Name) != planutil.Slug(opts.AppName) {
+		if opts.AppName != "" && app.SourceID != opts.AppName && app.Name != opts.AppName && app.Directory != opts.AppName && planutil.Slug(app.Name) != planutil.Slug(opts.AppName) {
 			continue
 		}
 

@@ -182,6 +182,9 @@ func applyCommitFromArgs(ctx context.Context, runRef string, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
+	if run.Run.Target == "coolify" {
+		return finishCoolifyMigrationLocked(ctx, run, false, "", stderr)
+	}
 	if run.Run.Target != "dokploy" {
 		return fmt.Errorf("commit --apply is only supported for target dokploy, got %q", run.Run.Target)
 	}

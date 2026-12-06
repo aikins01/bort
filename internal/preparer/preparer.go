@@ -94,6 +94,7 @@ type Result struct {
 type AppPlan struct {
 	Name            string           `json:"name"`
 	Directory       string           `json:"directory"`
+	SourceID        string           `json:"sourceId,omitempty"`
 	Platform        string           `json:"platform,omitempty"`
 	Role            string           `json:"role,omitempty"`
 	ProjectGroup    *ProjectGroup    `json:"projectGroup,omitempty"`
@@ -238,10 +239,16 @@ func Plan(opts Options) (Result, error) {
 	if opts.Target == "" {
 		opts.Target = "dokploy"
 	}
+	if opts.Target != "dokploy" && opts.Target != "coolify" {
+		return Result{}, fmt.Errorf("unsupported target %q; use dokploy or coolify", opts.Target)
+	}
 
 	index, err := readIndex(opts.BundleDir)
 	if err != nil {
 		return Result{}, err
+	}
+	if index.Source == "dokploy" && opts.Target != "coolify" {
+		return Result{}, fmt.Errorf("Dokploy source bundles require --target coolify")
 	}
 
 	result := Result{
@@ -252,10 +259,15 @@ func Plan(opts Options) (Result, error) {
 		SourceDockerEngineID: index.SourceDockerEngineID,
 		Status:               StatusGreen,
 	}
+	appNames := make(map[string]bool, len(index.Apps))
 	for _, app := range index.Apps {
-		if opts.AppName != "" && app.Name != opts.AppName && app.Directory != opts.AppName && planutil.Slug(app.Name) != planutil.Slug(opts.AppName) {
+		if opts.AppName != "" && app.SourceID != opts.AppName && app.Name != opts.AppName && app.Directory != opts.AppName && planutil.Slug(app.Name) != planutil.Slug(opts.AppName) {
 			continue
 		}
+		if opts.Target == "coolify" && appNames[app.Name] {
+			return Result{}, fmt.Errorf("duplicate Dokploy app name %q cannot identify separate run steps; rerun with --app and one source ID: %s", app.Name, strings.Join(sourceIDsNamed(index.Apps, app.Name), ", "))
+		}
+		appNames[app.Name] = true
 
 		appPlan, err := planApp(opts.BundleDir, opts.Target, app)
 		if err != nil {
@@ -265,6 +277,16 @@ func Plan(opts Options) (Result, error) {
 		result.Status = WorseStatus(result.Status, appPlan.Status)
 	}
 
+	if opts.Target == "coolify" && opts.AppName != "" {
+		if len(result.Apps) > 1 {
+			names := make([]string, 0, len(result.Apps))
+			for _, app := range result.Apps {
+				names = append(names, fmt.Sprintf("%s (%s)", app.Name, app.SourceID))
+			}
+			return Result{}, fmt.Errorf("--app %q matches %s; select one resource by its exact source ID", opts.AppName, strings.Join(names, ", "))
+		}
+		addPartialRouteHandoffGates(&result, index.Apps)
+	}
 	if len(result.Apps) == 0 {
 		if opts.AppName != "" {
 			return Result{}, fmt.Errorf("app %q not found in bundle", opts.AppName)
@@ -286,19 +308,25 @@ func planApp(bundleDir, target string, app exporter.AppSummary) (AppPlan, error)
 		return AppPlan{}, fmt.Errorf("read compose source for %s: %w", app.Name, err)
 	}
 
-	plan := AppPlan{Name: app.Name, Directory: app.Directory, Platform: app.Platform, Role: app.Role, ProjectGroup: projectGroup(app.ProjectGroup), Status: StatusGreen, Readiness: ReadinessReadyToCreate}
+	plan := AppPlan{Name: app.Name, Directory: app.Directory, SourceID: app.SourceID, Platform: app.Platform, Role: app.Role, ProjectGroup: projectGroup(app.ProjectGroup), Status: StatusGreen, Readiness: ReadinessReadyToCreate}
 	plan.Resources, err = resourceSpecs(app, appDir, topology, composeSource)
 	if err != nil {
 		return AppPlan{}, fmt.Errorf("read compose services for %s: %w", app.Name, err)
 	}
 	addReadinessGates(&plan, topology)
 	plan.add(SeverityInfo, "compose", fmt.Sprintf("would create %s compose app from compose.yaml", target))
-	addSourceControlActions(&plan)
-	addEnvironmentActions(&plan, topology)
+	addSourceControlActions(&plan, target)
+	addEnvironmentActions(&plan, topology, target)
 	addRouteActions(&plan, target)
-	addDataStoreActions(&plan)
-	addLinkedResourceActions(&plan)
-	addVolumeActions(&plan)
+	if target != "coolify" {
+		addDataStoreActions(&plan)
+	}
+	addLinkedResourceActions(&plan, target)
+	if target == "coolify" {
+		addCoolifyGates(&plan, app, topology)
+	} else {
+		addVolumeActions(&plan)
+	}
 	plan.Readiness = ReadinessFromGates(plan.Gates)
 	plan.Status = StatusFromReadiness(plan.Readiness)
 	plan.TargetResources = targetResources(target, plan)
@@ -309,6 +337,10 @@ func targetResources(target string, plan AppPlan) *TargetResources {
 	switch strings.ToLower(strings.TrimSpace(target)) {
 	case "dokploy":
 		return &TargetResources{Platform: "dokploy", DryRun: true, Dokploy: dokployResources(plan)}
+	case "coolify":
+		return &TargetResources{Platform: "coolify", DryRun: true, Coolify: &CoolifyResources{
+			ServiceName: plan.Name, ComposePath: plan.Resources.App.ComposePath, Project: plan.ProjectGroup,
+		}}
 	default:
 		return nil
 	}
@@ -326,7 +358,7 @@ func resourceSpecs(app exporter.AppSummary, appDir string, topology analyzer.Top
 	composeContents, composeErr := os.ReadFile(composePath)
 	resources := ResourceSpecs{
 		App:      appResource(app.Name, composeSource, composeContents, composeErr),
-		EnvFiles: envFileResources(appDir, app.PrivateEnvValues),
+		EnvFiles: envFileResources(appDir, app),
 	}
 	resources.SourceControl = sourceControlResource(topology.SourceControl)
 	for _, service := range topology.SourceServices {
@@ -493,10 +525,16 @@ func sourceControlResource(source *analyzer.SourceControl) *SourceControlResourc
 	}
 }
 
-func envFileResources(appDir string, privateEnvValues bool) []EnvFileResource {
-	paths := envFiles(appDir, privateEnvValues)
+func envFileResources(appDir string, app exporter.AppSummary) []EnvFileResource {
+	paths := envFiles(appDir, app.PrivateEnvValues)
 	resources := make([]EnvFileResource, 0, len(paths))
 	for _, path := range paths {
+		if app.Platform == "dokploy" && filepath.Base(path) == ".env" {
+			// Raw Dokploy dotenv can contain multiline values; line splitting
+			// would expose value fragments as variable names in the preview.
+			resources = append(resources, EnvFileResource{Path: ".env"})
+			continue
+		}
 		resource := envFileResource(path)
 		if len(resource.Keys) > 0 {
 			resources = append(resources, resource)
@@ -664,11 +702,15 @@ func addReadinessGates(plan *AppPlan, topology analyzer.Topology) {
 	}
 }
 
-func addEnvironmentActions(plan *AppPlan, topology analyzer.Topology) {
+func addEnvironmentActions(plan *AppPlan, topology analyzer.Topology, target string) {
 	_, hasMagicEnv := topologyRisk(topology, "env.coolify_service_magic")
+	magicEnvAction := "review preserved Coolify SERVICE_URL/SERVICE_FQDN/SERVICE_NAME values after Dokploy routes are in place"
+	if target == "coolify" {
+		magicEnvAction = "Coolify generates SERVICE_URL/SERVICE_FQDN values itself; a stateless import refuses Compose that sets or references them"
+	}
 	if len(plan.Resources.EnvFiles) == 0 {
 		if hasMagicEnv {
-			plan.add(SeverityInfo, "environment", "review preserved Coolify SERVICE_URL/SERVICE_FQDN/SERVICE_NAME values after Dokploy routes are in place")
+			plan.add(SeverityInfo, "environment", magicEnvAction)
 		}
 		return
 	}
@@ -681,7 +723,7 @@ func addEnvironmentActions(plan *AppPlan, topology analyzer.Topology) {
 	}
 	if len(items) == 0 {
 		if hasMagicEnv {
-			plan.add(SeverityInfo, "environment", "review preserved Coolify SERVICE_URL/SERVICE_FQDN/SERVICE_NAME values after Dokploy routes are in place")
+			plan.add(SeverityInfo, "environment", magicEnvAction)
 		}
 		return
 	}
@@ -692,16 +734,20 @@ func addEnvironmentActions(plan *AppPlan, topology analyzer.Topology) {
 	}
 	plan.add(severity, "environment", fmt.Sprintf("review and fill exported env examples before deploy: %s", strings.Join(items, ", ")))
 	if hasMagicEnv {
-		plan.add(SeverityInfo, "environment", "review preserved Coolify SERVICE_URL/SERVICE_FQDN/SERVICE_NAME values after Dokploy routes are in place")
+		plan.add(SeverityInfo, "environment", magicEnvAction)
 	}
 }
 
-func addSourceControlActions(plan *AppPlan) {
+func addSourceControlActions(plan *AppPlan, target string) {
 	if plan.Resources.SourceControl == nil {
 		return
 	}
 	control := plan.Resources.SourceControl
 	repo := planutil.Fallback(control.Repository, "the source repository")
+	if target == "coolify" {
+		plan.add(SeverityInfo, "source-control", fmt.Sprintf("would import %s as a Compose snapshot; connect Git credentials in Coolify separately", repo))
+		return
+	}
 	message := fmt.Sprintf("will not copy Coolify source credentials for %s; connect a Dokploy source after cutover for future Git deploys", repo)
 	if control.Auth == "https" || control.Auth == "git" {
 		message = fmt.Sprintf("will deploy %s from raw compose/image snapshot; connect it in Dokploy later only if future Git deploys are needed", repo)
@@ -747,7 +793,7 @@ func addDataStoreActions(plan *AppPlan) {
 	}
 }
 
-func addLinkedResourceActions(plan *AppPlan) {
+func addLinkedResourceActions(plan *AppPlan, target string) {
 	linksByKind := map[string][]LinkedResourceCandidate{}
 	for _, link := range plan.Resources.LinkedResources {
 		linksByKind[link.Kind] = append(linksByKind[link.Kind], link)
@@ -761,6 +807,10 @@ func addLinkedResourceActions(plan *AppPlan) {
 		}
 
 		links := linksByKind[requirement.Kind]
+		if target == "coolify" && len(links) > 0 {
+			plan.add(SeverityWarn, "linked-resource", fmt.Sprintf("review source %s dependencies before importing to Coolify: %s", supportResourceKindLabel(requirement.Kind), summarizeSupportResourceLabels(linkedResourceCandidateLabels(links), 4)))
+			continue
+		}
 		switch {
 		case len(links) == 0:
 			plan.add(SeverityInfo, "linked-resource", fmt.Sprintf("will keep existing %s settings%s", supportResourceKindLabel(requirement.Kind), evidence))
@@ -1016,4 +1066,14 @@ func WorseStatus(a, b Status) Status {
 		return StatusYellow
 	}
 	return StatusGreen
+}
+
+func sourceIDsNamed(apps []exporter.AppSummary, name string) []string {
+	var ids []string
+	for _, app := range apps {
+		if app.Name == name {
+			ids = append(ids, app.SourceID)
+		}
+	}
+	return ids
 }

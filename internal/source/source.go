@@ -9,6 +9,12 @@ import (
 type ScanOptions struct {
 	IncludeEnvValues bool
 	Coolify          CoolifyOptions
+	Dokploy          DokployOptions
+}
+
+type DokployOptions struct {
+	BaseURL string
+	Token   string
 }
 
 type CoolifyOptions struct {
