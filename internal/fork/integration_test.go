@@ -4,6 +4,7 @@ package fork
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +17,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/aikins01/bort/internal/dockercli"
+	"github.com/aikins01/bort/internal/dockerrun"
 )
 
 // These tests run Bort against real Docker with the stack in
@@ -358,6 +362,33 @@ ALTER DATABASE "odd = name" SET timezone = 'Africa/Accra';`)
 	}
 	if state := dockerOut(t, "inspect", "-f", "{{.State.Status}}", container(t, s.project, "writer")); state != "running" {
 		t.Errorf("source writer is %s after a refusal", state)
+	}
+}
+
+func TestIntegrationSecondPassCatchesSameSecondChange(t *testing.T) {
+	if os.Getenv("BORT_DOCKER_TESTS") != "1" {
+		t.Skip("set BORT_DOCKER_TESTS=1 to run fork tests against real Docker")
+	}
+	helper := dockerOut(t, "run", "-d", "--rm", "--network", "none", "-v", "/src/0", "-v", "/dst/0", "--entrypoint", "sleep", rsyncImage, "infinity")
+	t.Cleanup(func() { dockerOut(t, "rm", "-f", "-v", helper) })
+	endpoint, err := dockercli.ResolveEndpoint(context.Background(), "docker", os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := testEngine(t, localDocker{dockerrun.Local{Host: endpoint}})
+	pass := func(change string, writersRun bool) {
+		t.Helper()
+		dockerOut(t, "exec", helper, "sh", "-c", change)
+		if err := e.copyPass(context.Background(), helper, 1, writersRun); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Two versions of one size from the same second, the later one renamed into
+	// place, as when an app rewrites a small state file.
+	pass("cd /src/0; until echo old > state; sleep 0.02; echo new > next; [ $(stat -c %Y state) = $(stat -c %Y next) ]; do :; done", true)
+	pass("cd /src/0; mv next state; echo x > added", false)
+	if got := dockerOut(t, "exec", helper, "sh", "-c", "cd /dst/0; ls; cat state"); got != "added\nstate\nnew" {
+		t.Fatalf("copy after the second pass = %q", got)
 	}
 }
 

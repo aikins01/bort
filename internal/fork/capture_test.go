@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,6 +26,8 @@ type fakeDocker struct {
 	mu     sync.Mutex
 	log    []string
 	failAt string
+	// rsyncExits is the exit code of the nth rsync, counted from 1.
+	rsyncExits map[int]int
 	// lockTimeouts makes the first n LOCK TABLE statements time out.
 	lockTimeouts int
 	// roleChanges makes the first n role listings after the thaw differ
@@ -99,6 +102,9 @@ func (f *fakeDocker) Output(ctx context.Context, args ...string) ([]byte, error)
 	}
 	if step == f.failAt || step == "rsync" && f.failAt == "rsync2" && f.count("rsync") > 1 {
 		return nil, fmt.Errorf("injected failure at %s", step)
+	}
+	if code := f.rsyncExits[f.count("rsync")]; step == "rsync" && code != 0 {
+		return nil, fmt.Errorf("docker exec rsync: %w", exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run())
 	}
 	if step == "unpause" && f.unpauseErr != nil {
 		return nil, f.unpauseErr
@@ -342,6 +348,33 @@ func TestCaptureUnpausesOnEveryErrorAfterPause(t *testing.T) {
 				t.Fatalf("a Postgres session of the capture was left open: %v", log)
 			}
 		})
+	}
+}
+
+func TestCaptureAllowsSkippedFilesOnlyWhileWritersRun(t *testing.T) {
+	for _, test := range []struct {
+		pass, code int
+		want       string
+	}{
+		{1, 24, "injected failure at prepare"},
+		{1, 23, "injected failure at prepare"},
+		{1, 11, "first copy pass"},
+		{2, 24, "second copy pass"},
+		{2, 23, "second copy pass"},
+	} {
+		d := &fakeDocker{t: t, failAt: "prepare", rsyncExits: map[int]int{test.pass: test.code}}
+		e := testEngine(t, d)
+		reported := false
+		e.progress = func(event Event) {
+			reported = reported || strings.Contains(event.Message, fmt.Sprintf("exit status %d", test.code))
+		}
+		_, _, err := e.capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second})
+		if err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("rsync exit %d in pass %d = %v, want %q", test.code, test.pass, err, test.want)
+		}
+		if want := test.pass == 1 && test.code == 23; reported != want {
+			t.Errorf("rsync exit %d in pass %d reported as progress = %t, want %t", test.code, test.pass, reported, want)
+		}
 	}
 }
 

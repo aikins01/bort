@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -246,7 +247,7 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 		defer func() { _, _ = e.docker.Output(context.WithoutCancel(ctx), "rm", "-f", helper) }()
 		record.Reflink = e.probeReflink(ctx, helper)
 		e.phase("capture.first-pass", fmt.Sprintf("copying %d volume(s) while %s runs", len(record.Volumes), src.Name))
-		if err := e.copyPass(ctx, helper, len(record.Volumes)); err != nil {
+		if err := e.copyPass(ctx, helper, len(record.Volumes), true); err != nil {
 			return fmt.Errorf("first copy pass: %w", err)
 		}
 	}
@@ -399,7 +400,7 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 	// Second copy pass, within the freeze deadline.
 	if helper != "" {
 		passCtx, cancel := context.WithDeadline(ctx, frozenAt.Add(opts.MaxFreeze))
-		err := e.copyPass(passCtx, helper, len(record.Volumes))
+		err := e.copyPass(passCtx, helper, len(record.Volumes), false)
 		cancel()
 		if err != nil {
 			if errors.Is(passCtx.Err(), context.DeadlineExceeded) {
@@ -461,7 +462,18 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 	return nil
 }
 
-func (e *Engine) copyPass(ctx context.Context, helper string, count int) error {
+// rsync's exit codes when it skipped some files and copied the rest. A file
+// that vanishes usually gives rsyncVanished, but rsyncPartial if it does so
+// just before its ACLs are read. rsyncPartial also covers real read errors.
+const (
+	rsyncPartial  = 23
+	rsyncVanished = 24
+)
+
+// copyPass copies every source volume into its capture volume. While the
+// writers still run, it may skip files: the pass after the pause copies them,
+// deletes what is gone, and fails on any file it cannot read.
+func (e *Engine) copyPass(ctx context.Context, helper string, count int, writersRun bool) error {
 	var wg sync.WaitGroup
 	errs := make([]error, count)
 	for i := 0; i < count; i++ {
@@ -473,6 +485,25 @@ func (e *Engine) copyPass(ctx context.Context, helper string, count int) error {
 		}(i)
 	}
 	wg.Wait()
+	for i, err := range errs {
+		var exit *exec.ExitError
+		if !writersRun || !errors.As(err, &exit) {
+			continue
+		}
+		switch exit.ExitCode() {
+		case rsyncPartial:
+			// Reported because a lasting error can end the next pass with a
+			// timeout that does not name it. rsync also prints a line for
+			// every vanished file, which can be thousands.
+			lines := slices.DeleteFunc(strings.Split(err.Error(), "\n"), func(line string) bool {
+				return strings.HasPrefix(line, "file has vanished: ")
+			})
+			e.phase("capture.first-pass", "some files were skipped; the copy during the pause retries them: "+strings.Join(lines, "\n"))
+			errs[i] = nil
+		case rsyncVanished:
+			errs[i] = nil
+		}
+	}
 	return errors.Join(errs...)
 }
 
