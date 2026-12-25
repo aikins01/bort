@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,14 +65,15 @@ func captureVolumes(src *sourceProject, anonymous map[string]bool, id string) []
 }
 
 // capture takes an aligned capture of src and prepares it, retrying once if
-// an automatic Redis save raced the copy. It returns the capture's shared
-// lock, held since before the capture record existed, so garbage collection
-// never sees the capture unlocked before the caller clones it.
+// an automatic Redis save, or a change to Postgres databases or roles, raced
+// the copy. It returns the capture's shared lock, held since before the
+// capture record existed, so garbage collection never sees the capture
+// unlocked before the caller clones it.
 func (e *Engine) capture(ctx context.Context, src *sourceProject, anonymous map[string]bool, opts captureOptions) (CaptureRecord, *fileLock, error) {
 	if err := e.checkLiveLock(); err != nil {
 		return CaptureRecord{}, nil, err
 	}
-	e.reapFreezes(ctx)
+	e.reapFreezes(ctx, src.Name)
 	var refused []string
 	for _, name := range sortedKeys(src.Services) {
 		service := src.Services[name]
@@ -90,7 +92,7 @@ func (e *Engine) capture(ctx context.Context, src *sourceProject, anonymous map[
 	}
 	for attempt := 0; ; attempt++ {
 		record, lock, err := e.captureOnce(ctx, src, anonymous, opts)
-		if errors.Is(err, errRedisSaveReplaced) && attempt == 0 {
+		if (errors.Is(err, errRedisSaveReplaced) || errors.Is(err, errServerChanged)) && attempt == 0 {
 			e.phase("capture.retry", "retrying the capture once: "+err.Error())
 			continue
 		}
@@ -151,24 +153,52 @@ func (e *Engine) captureLocked(ctx context.Context, id string, src *sourceProjec
 	return record, nil
 }
 
-// pgCapture is one Postgres store's open capture transaction.
+// pgCapture is one Postgres server's open capture: a session and transaction
+// in each database, because a snapshot is only valid in its own database.
 type pgCapture struct {
-	service *sourceService
-	session *pgSession
-	pid     int
-	app     string
-	cleanup func()
-	done    bool
+	service   *sourceService
+	databases []*pgDatabase
+	app       string
+	cleanup   func()
+	inventory pgInventory
+	monitor   *pgMonitor
+	closed    bool
+}
+
+type pgDatabase struct {
+	name     string
+	session  *pgSession
+	tables   []string
+	snapshot string
+	done     bool
+}
+
+func (d *pgDatabase) close() {
+	if !d.done {
+		d.session.close()
+		d.done = true
+	}
+}
+
+// backend is how to find and end every session of the capture on this server.
+func (p *pgCapture) backend() BackendSession {
+	creds := p.service.pgCreds()
+	return BackendSession{Container: p.service.ContainerID, ApplicationName: p.app, User: creds.User, Database: creds.Database}
 }
 
 func (p *pgCapture) close() {
-	if !p.done {
-		p.session.close()
-		p.done = true
+	if p.closed {
+		return
+	}
+	p.closed = true
+	if p.monitor != nil {
+		p.monitor.close()
+	}
+	for _, db := range p.databases {
+		db.close()
 	}
 	if p.cleanup != nil {
 		p.cleanup()
-		p.cleanup = nil
 	}
 }
 
@@ -180,7 +210,7 @@ type redisCapture struct {
 	lastSave   int64
 }
 
-func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *CaptureRecord, opts captureOptions) error {
+func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *CaptureRecord, opts captureOptions) (err error) {
 	labels := map[string]string{labelCapture: record.ID}
 	var writers, pgServices, redisServices []*sourceService
 	for _, name := range sortedKeys(src.Services) {
@@ -221,20 +251,35 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 	}
 
 	// Postgres locks, still while production runs. On every return path
-	// Bort ends its own sessions first and only then releases the watchdog,
-	// so a kill in between still leaves the watchdog to end them.
+	// Bort ends its own sessions first and only then removes the freeze
+	// record and releases the watchdog, so a kill in between still leaves
+	// the watchdog to end them.
 	var pgs []*pgCapture
 	var watchdog *watchdogHandle
+	freezePath := e.freezePath(record.ID)
 	thawFailed := false
 	defer func() {
+		settled := !thawFailed
 		for _, pg := range pgs {
+			if err != nil && !pg.closed {
+				pg.monitor.halt()
+				if !thawFailed {
+					err = pg.monitor.explain(pg.service.Name, err)
+				}
+				// A failed dump can leave its pg_dump running in the container.
+				if pg.monitor.end(ctx, e, pg.backend()) != nil {
+					settled = false
+				}
+			}
 			pg.close()
 		}
-		if thawFailed {
+		if !settled {
 			watchdog.abandon()
-		} else {
-			watchdog.done()
+			return
 		}
+		_ = os.Remove(freezePath)
+		_ = os.Remove(freezePath + ".log")
+		watchdog.done()
 	}()
 	for _, service := range pgServices {
 		pg, err := e.openPgCapture(ctx, service, record.ID)
@@ -253,26 +298,18 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 	}
 
 	// Arm the watchdog, then freeze the writers.
-	freeze := FreezeRecord{APIVersion: freezeAPIVersion, CaptureID: record.ID, Endpoint: e.endpoint, Deadline: e.now().Add(opts.MaxFreeze + freezeGrace).UTC()}
+	freeze := FreezeRecord{APIVersion: freezeAPIVersion, CaptureID: record.ID, SourceProject: src.Name, Endpoint: e.endpoint, Deadline: e.now().Add(opts.MaxFreeze + freezeGrace).UTC()}
 	for _, writer := range writers {
 		freeze.Containers = append(freeze.Containers, writer.ContainerID)
 	}
 	for _, pg := range pgs {
-		creds := pg.service.pgCreds()
-		freeze.Backends = append(freeze.Backends, BackendSession{Container: pg.service.ContainerID, PID: pg.pid, ApplicationName: pg.app, User: creds.User, Database: creds.Database})
+		freeze.Backends = append(freeze.Backends, pg.backend())
 	}
 	freeze.BortPID = os.Getpid()
-	freezePath := e.freezePath(record.ID)
 	if err := writeJSONAtomic(freezePath, freeze); err != nil {
 		return err
 	}
-	defer func() {
-		if !thawFailed {
-			_ = os.Remove(freezePath)
-			_ = os.Remove(freezePath + ".log")
-		}
-	}()
-	watchdog, err := e.armWatchdog(freezePath)
+	watchdog, err = e.armWatchdog(freezePath)
 	if err != nil {
 		return err
 	}
@@ -283,10 +320,12 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 
 	e.phase("capture.freeze", fmt.Sprintf("pausing %d writer(s)", len(writers)))
 	frozen := false
-	// thaw unpauses each writer on its own, so one that already runs does
-	// not stop the others. Only when all run does the watchdog stand down;
-	// otherwise the freeze record stays and the watchdog is abandoned, so it
-	// thaws them itself.
+	// escaped holds writers that were no longer paused when Bort thawed.
+	var escaped []string
+	// thaw unpauses each writer on its own, so one that already runs or is
+	// gone does not stop the others. Only when none stays paused does the
+	// watchdog stand down; otherwise the freeze record stays and the
+	// watchdog is abandoned, so it thaws them itself.
 	thaw := func() error {
 		if !frozen {
 			return nil
@@ -294,7 +333,10 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 		frozen = false
 		var errs []error
 		for _, id := range freeze.Containers {
-			if _, err := e.docker.Output(context.WithoutCancel(ctx), "unpause", id); err != nil && !strings.Contains(err.Error(), "is not paused") {
+			_, err := e.docker.Output(context.WithoutCancel(ctx), "unpause", id)
+			if notPaused(err) {
+				escaped = append(escaped, id)
+			} else if err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -303,6 +345,9 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 			return err
 		}
 		watchdog.thawed()
+		// If Bort and the watchdog are both killed from here on, a later
+		// command must not resume what the user has paused since.
+		updateFreeze(freezePath, func(record *FreezeRecord) { record.Containers = nil })
 		return nil
 	}
 	defer func() { _ = thaw() }()
@@ -317,12 +362,25 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 
 	// Fix the moment.
 	for i, pg := range pgs {
-		rows, err := pg.session.query("SELECT pg_export_snapshot() || '|' || pg_current_wal_lsn();")
-		if err != nil || len(rows) != 1 {
-			return fmt.Errorf("export the Postgres snapshot for %s: %v", pg.service.Name, err)
+		lsn := ""
+		for _, db := range pg.databases {
+			rows, err := db.session.query("SELECT pg_export_snapshot() || '|' || pg_current_wal_lsn();")
+			if err != nil || len(rows) != 1 {
+				return fmt.Errorf("export the Postgres snapshot for %s/%s: %v", pg.service.Name, db.name, err)
+			}
+			db.snapshot, lsn, _ = strings.Cut(rows[0], "|")
+			// A table made since the locks were taken is in the snapshot but
+			// not locked. Truncating it after the thaw would empty it in the
+			// dump, because TRUNCATE ignores older snapshots.
+			tables, err := db.session.query(tablesQuery)
+			if err != nil {
+				return fmt.Errorf("list the tables in %s/%s: %w", pg.service.Name, db.name, err)
+			}
+			if !slices.Equal(tables, db.tables) {
+				return errServerChanged
+			}
 		}
-		snapshot, lsn, _ := strings.Cut(rows[0], "|")
-		record.Stores = append(record.Stores, CaptureStore{Service: pg.service.Name, Kind: kindPostgres, ImageID: pg.service.ImageID, Target: pg.service.DataTarget, Snapshot: snapshot, WALLSN: lsn, Capture: fmt.Sprintf("bort-cap-%s-pg%d", record.ID, i)})
+		record.Stores = append(record.Stores, CaptureStore{Service: pg.service.Name, Kind: kindPostgres, ImageID: pg.service.ImageID, Target: pg.service.DataTarget, WALLSN: lsn, Capture: fmt.Sprintf("bort-cap-%s-pg%d", record.ID, i)})
 	}
 	for i, rc := range rediss {
 		if _, err := e.redis(ctx, rc.service, "BGSAVE"); err != nil {
@@ -358,13 +416,27 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 	if thawErr != nil {
 		return fmt.Errorf("unpause writers: %w", thawErr)
 	}
+	if len(escaped) > 0 {
+		var names []string
+		for _, writer := range writers {
+			if slices.Contains(escaped, writer.ContainerID) {
+				names = append(names, writer.Name)
+			}
+		}
+		return refuse("writer_not_frozen", "something resumed, stopped or removed %s during the freeze, so the capture is not aligned; fork again", strings.Join(names, ", "))
+	}
 	e.phase("capture.thaw", fmt.Sprintf("writers resumed after %d ms", record.FreezeMs))
 
-	// After the thaw: dump each Postgres from its exported snapshot.
+	// After the thaw: dump each Postgres from its exported snapshots. Every
+	// server's roles come first, because they are read as they are now, and a
+	// change since the freeze discards the capture.
 	for i, pg := range pgs {
-		store := &record.Stores[i]
-		store.Dump = filepath.Join(e.captureDir(record.ID), "pg-"+safeSegment(pg.service.Name)+".dump")
-		if err := e.dumpPostgres(ctx, pg, store.Snapshot, store.Dump); err != nil {
+		if err := e.dumpRoles(ctx, record.ID, pg, &record.Stores[i]); err != nil {
+			return err
+		}
+	}
+	for i, pg := range pgs {
+		if err := e.dumpDatabases(ctx, record.ID, pg, &record.Stores[i]); err != nil {
 			return err
 		}
 	}
@@ -381,7 +453,7 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 		pg.close()
 	}
 
-	if err := e.prepare(ctx, src, record, rediss); err != nil {
+	if err := e.prepare(ctx, src, record, pgs, rediss); err != nil {
 		return err
 	}
 	record.SizeBytes = e.measureVolumes(ctx, record)
@@ -411,33 +483,13 @@ func (e *Engine) probeReflink(ctx context.Context, helper string) bool {
 }
 
 func (e *Engine) openPgCapture(ctx context.Context, service *sourceService, captureID string) (*pgCapture, error) {
-	creds := service.pgCreds()
-	app := "bort-capture-" + captureID
 	for attempt := 0; ; attempt++ {
-		args := []string{"exec", "-i"}
-		cleanup := func() {}
-		if creds.Password != "" {
-			path, done, err := stagePgpass(ctx, e.docker, service.ContainerID, e.dir, creds.Password)
-			if err != nil {
-				return nil, err
-			}
-			cleanup = func() { _ = done() }
-			args = append(args, "-e", "PGPASSFILE="+path)
-		}
-		args = append(args, service.ContainerID, "psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-U", creds.User, "-d", creds.Database)
-		raw, err := e.docker.session(ctx, args...)
-		if err != nil {
-			cleanup()
-			return nil, fmt.Errorf("open a Postgres session in %s: %w", service.Name, err)
-		}
-		pg := &pgCapture{service: service, session: &pgSession{s: raw}, app: app, cleanup: cleanup}
-		err = pg.lock()
+		pg, err := e.lockServer(ctx, service, "bort-capture-"+captureID)
 		if err == nil {
 			return pg, nil
 		}
-		pg.close()
 		if !errors.Is(err, errLockTimeout) {
-			return nil, fmt.Errorf("lock tables in %s: %w", service.Name, err)
+			return nil, err
 		}
 		if attempt >= len(lockRetrySchedule) {
 			blockers := e.pgBlockers(ctx, service)
@@ -451,61 +503,113 @@ func (e *Engine) openPgCapture(ctx context.Context, service *sourceService, capt
 	}
 }
 
+// lockServer opens a session in every database and locks its tables. On any
+// failure it closes them all, so no lock is held between retries.
+func (e *Engine) lockServer(ctx context.Context, service *sourceService, app string) (_ *pgCapture, err error) {
+	names, maxTables, err := e.checkServer(ctx, service)
+	if err != nil {
+		return nil, err
+	}
+	creds := service.pgCreds()
+	pg := &pgCapture{service: service, app: app}
+	defer func() {
+		if err != nil {
+			pg.close()
+			if pg.monitor != nil && pg.monitor.blocked {
+				err = fmt.Errorf("%w: another table lock was waiting for the capture", errLockTimeout)
+			} else if pg.monitor != nil {
+				err = pg.monitor.explain(service.Name, err)
+			}
+		}
+	}()
+	args := []string{"exec", "-i", "-e", pgdump.SessionOptions, "-e", "PGAPPNAME=" + app}
+	if creds.Password != "" {
+		path, done, err := stagePgpass(ctx, e.docker, service.ContainerID, e.dir, creds.Password)
+		if err != nil {
+			return nil, err
+		}
+		pg.cleanup = func() { _ = done() }
+		args = append(args, "-e", "PGPASSFILE="+path)
+	}
+	args = append(args, service.ContainerID, "psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-U", creds.User, "-d")
+	open := func(ctx context.Context, database string) (*pgSession, error) {
+		raw, err := e.docker.session(ctx, append(args[:len(args):len(args)], pgdump.ConnArg(database))...)
+		if err != nil {
+			return nil, fmt.Errorf("open a Postgres session in %s/%s: %w", service.Name, database, err)
+		}
+		return &pgSession{s: raw}, nil
+	}
+	monitorCtx, kill := context.WithCancel(ctx)
+	monitor, err := open(monitorCtx, creds.Database)
+	if err != nil {
+		kill()
+		return nil, err
+	}
+	pg.monitor = e.startMonitor(ctx, monitor, kill, pg.backend())
+	for _, name := range names {
+		session, err := open(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		db := &pgDatabase{name: name, session: session}
+		pg.databases = append(pg.databases, db)
+		// This must run before lock opens the transaction, whose first SELECT
+		// takes the snapshot.
+		lost, err := db.session.query(extensionsQuery + ";")
+		if err != nil {
+			return nil, fmt.Errorf("list the extensions in %s/%s: %w", service.Name, name, err)
+		}
+		if len(lost) > 0 {
+			return nil, refuse("postgres_extension", "%s/%s has extensions whose owner or version Postgres leaves out of its dumps: %s", service.Name, name, strings.Join(lost, "; "))
+		}
+		if err := db.lock(service.Name, maxTables); err != nil {
+			return nil, fmt.Errorf("lock tables in %s/%s: %w", service.Name, name, err)
+		}
+		maxTables -= len(db.tables)
+	}
+	return pg, nil
+}
+
+const tablesQuery = `SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' ORDER BY 1;`
+
 // lock lists the tables outside any transaction, then opens a REPEATABLE
 // READ transaction that locks them all before its first SELECT. The
 // snapshot is taken by the first SELECT, during the freeze, while these
 // locks keep DDL from changing the tables before pg_dump reads them.
-func (p *pgCapture) lock() error {
-	if _, err := p.session.query(fmt.Sprintf("SET application_name = %s; SET idle_in_transaction_session_timeout = 0; SET lock_timeout = '2s';", quoteLiteral(p.app))); err != nil {
+func (d *pgDatabase) lock(service string, maxTables int) error {
+	if _, err := d.session.query("SET lock_timeout = '2s'; SELECT set_config(name, '0', false) FROM pg_settings WHERE name IN ('statement_timeout', 'transaction_timeout', 'idle_in_transaction_session_timeout');"); err != nil {
 		return err
 	}
-	rows, err := p.session.query("SELECT pg_backend_pid();")
-	if err != nil || len(rows) != 1 {
-		return fmt.Errorf("read the backend PID: %v", err)
-	}
-	p.pid, _ = strconv.Atoi(rows[0])
-	tables, err := p.session.query(`SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' ORDER BY 1;`)
-	if err != nil {
+	var err error
+	if d.tables, err = d.session.query(tablesQuery); err != nil {
 		return err
 	}
-	if _, err := p.session.query("BEGIN ISOLATION LEVEL REPEATABLE READ;"); err != nil {
+	if len(d.tables) > maxTables {
+		return refuse("postgres_locks", "%s has too many tables to lock at once without starving the app of locks: database %s has %d, and only %d more may be locked; raise max_locks_per_transaction", service, d.name, len(d.tables), maxTables)
+	}
+	if _, err := d.session.query("BEGIN ISOLATION LEVEL REPEATABLE READ;"); err != nil {
 		return err
 	}
-	if len(tables) > 0 {
-		if _, err := p.session.query("LOCK TABLE " + strings.Join(tables, ", ") + " IN ACCESS SHARE MODE;"); err != nil {
+	if len(d.tables) > 0 {
+		if _, err := d.session.query("LOCK TABLE " + strings.Join(d.tables, ", ") + " IN ACCESS SHARE MODE;"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// pgBlockers names the sessions holding exclusive locks on user relations in
+// any database, because the lock that timed out may be in any of them.
 func (e *Engine) pgBlockers(ctx context.Context, service *sourceService) string {
-	creds := service.pgCreds()
-	out, err := e.docker.Output(ctx, "exec", service.ContainerID, "psql", "-X", "-q", "-A", "-t", "-U", creds.User, "-d", creds.Database, "-c",
-		`SELECT DISTINCT a.pid || ' (' || coalesce(nullif(a.application_name, ''), a.usename) || '): ' || left(regexp_replace(a.query, '\s+', ' ', 'g'), 120) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid JOIN pg_class c ON c.oid = l.relation WHERE l.granted AND l.mode = 'AccessExclusiveLock' AND c.relkind IN ('r', 'p') AND a.pid <> pg_backend_pid()`)
+	lines, err := pgdump.Query(ctx, e.docker, service.ContainerID, service.pgCreds(), e.dir,
+		`SELECT DISTINCT a.pid || ' (' || coalesce(nullif(a.application_name, ''), a.usename) || ' in ' || a.datname || '): ' || left(regexp_replace(a.query, '\s+', ' ', 'g'), 120) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.granted AND l.locktype = 'relation' AND l.mode = 'AccessExclusiveLock' AND l.relation >= 16384 AND a.pid <> pg_backend_pid()`)
 	if err != nil {
 		return "unknown (" + err.Error() + ")"
 	}
-	if lines := trimLines(out); len(lines) > 0 {
+	if len(lines) > 0 {
 		return strings.Join(lines, "; ")
 	}
 	return "no session holds an exclusive table lock any more"
-}
-
-func (e *Engine) dumpPostgres(ctx context.Context, pg *pgCapture, snapshot, path string) error {
-	e.phase("capture.dump", "dumping "+pg.service.Name+" from the exported snapshot")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	if err := pgDump(ctx, e.docker, pg.service.ContainerID, pg.service.pgCreds(), snapshot, e.dir, file); err != nil {
-		return fmt.Errorf("dump %s: %w", pg.service.Name, err)
-	}
-	if _, err := pg.session.query("COMMIT;"); err != nil {
-		return fmt.Errorf("end the capture transaction in %s: %w", pg.service.Name, err)
-	}
-	return file.Sync()
 }
 
 func (e *Engine) redis(ctx context.Context, service *sourceService, args ...string) (string, error) {
@@ -605,6 +709,7 @@ func (e *Engine) finishRedisCapture(ctx context.Context, rc *redisCapture, path 
 		}
 	}
 	if _, err := e.docker.Output(ctx, "cp", rc.service.ContainerID+":"+strings.TrimRight(rc.dir, "/")+"/"+rc.dbfilename, path); err != nil {
+		_ = os.Remove(path)
 		return 0, fmt.Errorf("copy the Redis save from %s: %w", rc.service.Name, err)
 	}
 	out, err := e.redis(ctx, rc.service, "LASTSAVE")
@@ -670,5 +775,4 @@ func jitter(d time.Duration) time.Duration {
 
 var (
 	stagePgpass = pgdump.StagePgpass
-	pgDump      = pgdump.Dump
 )

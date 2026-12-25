@@ -464,11 +464,12 @@ func TestScanSkipsForkContainers(t *testing.T) {
 			case args[0] == "info":
 				return []byte("engine-test\n"), nil
 			case args[0] == "ps":
-				return []byte("app\nfork\n"), nil
+				return []byte("app\nfork\nhelper\n"), nil
 			case args[0] == "inspect":
 				return []byte(`[
 					{"Id":"app","Name":"/shop-web-1","Image":"sha256:web","Config":{"Image":"web:1","Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"}},"State":{"Status":"running"},"Mounts":[{"Type":"volume","Name":"shop_uploads","Destination":"/uploads","RW":true}],"NetworkSettings":{"Ports":{},"Networks":{}}},
-					{"Id":"fork","Name":"/bort-fork-try-web-1","Image":"sha256:web","Config":{"Image":"sha256:web","Labels":{"com.docker.compose.project":"bort-fork-try","com.docker.compose.service":"web","bort.fork":"try"}},"State":{"Status":"running"},"Mounts":[{"Type":"volume","Name":"shop_uploads","Destination":"/uploads","RW":true}],"NetworkSettings":{"Ports":{},"Networks":{}}}
+					{"Id":"fork","Name":"/bort-fork-try-web-1","Image":"sha256:web","Config":{"Image":"sha256:web","Labels":{"com.docker.compose.project":"bort-fork-try","com.docker.compose.service":"web","bort.fork":"try"}},"State":{"Status":"running"},"Mounts":[{"Type":"volume","Name":"shop_uploads","Destination":"/uploads","RW":true}],"NetworkSettings":{"Ports":{},"Networks":{}}},
+					{"Id":"helper","Name":"/loving_jemison","Image":"sha256:rsync","Config":{"Image":"rsync","Labels":{"bort.capture":"c-1"}},"State":{"Status":"running"},"Mounts":[{"Type":"volume","Name":"shop_uploads","Destination":"/src/0","RW":false}],"NetworkSettings":{"Ports":{},"Networks":{}}}
 				]`), nil
 			case args[0] == "image":
 				return []byte(`[]`), nil

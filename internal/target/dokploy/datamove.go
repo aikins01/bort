@@ -1003,7 +1003,7 @@ func (c *Client) applyDumpDataStore(ctx context.Context, actx *applyContext, ste
 	}
 	defer file.Close()
 
-	return pgdump.Dump(ctx, runner, src.ID, creds, "", filepath.Dir(dumpPath), file)
+	return pgdump.Dump(ctx, runner, src.ID, creds, filepath.Dir(dumpPath), file)
 }
 
 // applyRestoreDataStore loads the dump file into the target data store

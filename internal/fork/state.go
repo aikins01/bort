@@ -173,38 +173,47 @@ type CaptureVolume struct {
 // CaptureStore is one data store captured logically and prepared into a
 // ready-to-start volume.
 type CaptureStore struct {
-	Service  string `json:"service"`
-	Kind     string `json:"kind"`
-	ImageID  string `json:"imageId"`
-	Target   string `json:"target"`
-	Capture  string `json:"capture"`
-	Dump     string `json:"dump,omitempty"`
-	Snapshot string `json:"snapshot,omitempty"`
-	WALLSN   string `json:"walLsn,omitempty"`
-	LastSave int64  `json:"lastSave,omitempty"`
+	Service string `json:"service"`
+	Kind    string `json:"kind"`
+	ImageID string `json:"imageId"`
+	Target  string `json:"target"`
+	Capture string `json:"capture"`
+	// Dump is the Redis save, or the Postgres server's roles.
+	Dump string `json:"dump,omitempty"`
+	// Databases holds every database of a Postgres server.
+	Databases []CaptureDatabase `json:"databases,omitempty"`
+	WALLSN    string            `json:"walLsn,omitempty"`
+	LastSave  int64             `json:"lastSave,omitempty"`
+}
+
+type CaptureDatabase struct {
+	Name     string `json:"name"`
+	Snapshot string `json:"snapshot"`
+	Dump     string `json:"dump"`
 }
 
 // FreezeRecord is written before any container is paused, so a watchdog or
 // a later command can always thaw what this capture froze.
 type FreezeRecord struct {
-	APIVersion  string           `json:"apiVersion"`
-	CaptureID   string           `json:"captureId"`
-	Endpoint    string           `json:"endpoint"`
-	Containers  []string         `json:"containers"`
-	Backends    []BackendSession `json:"backends,omitempty"`
-	Deadline    time.Time        `json:"deadline"`
-	WatchdogPID int              `json:"watchdogPid,omitempty"`
+	APIVersion string `json:"apiVersion"`
+	CaptureID  string `json:"captureId"`
+	// SourceProject names the source lock that guards these containers.
+	SourceProject string           `json:"sourceProject"`
+	Endpoint      string           `json:"endpoint"`
+	Containers    []string         `json:"containers"`
+	Backends      []BackendSession `json:"backends,omitempty"`
+	Deadline      time.Time        `json:"deadline"`
+	WatchdogPID   int              `json:"watchdogPid,omitempty"`
 	// BortPID is the capturing process; a record is live while it or the
 	// watchdog runs.
 	BortPID  int    `json:"bortPid,omitempty"`
 	ThawedBy string `json:"thawedBy,omitempty"`
 }
 
-// BackendSession names a capture's Postgres session by PID and
-// application_name, so a reused PID is never terminated.
+// BackendSession names a capture's sessions on one Postgres server. The
+// application_name holds the capture ID, so it matches no other session.
 type BackendSession struct {
 	Container       string `json:"container"`
-	PID             int    `json:"pid"`
 	ApplicationName string `json:"applicationName"`
 	User            string `json:"user"`
 	Database        string `json:"database"`

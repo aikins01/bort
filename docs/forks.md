@@ -17,10 +17,24 @@ Fork commands run on macOS and Linux with Docker 28 or later. They use your curr
 | --- | --- |
 | Code | In a git repository, a new worktree on branch `bort/<name>`, checked out from `HEAD` outside the repository. Files git ignores that the stack needs, such as `.env`, are copied in. Uncommitted changes in your checkout are not carried over. |
 | Definition | The project's own compose files, rendered from the worktree. Running images are pinned by image ID. |
-| Data | Every Postgres and Redis service and every named volume, captured at the same moment. |
+| Data | Every Postgres and Redis service and every named volume, captured at the same moment. A Postgres service is copied as a whole server: every database, role, owner and grant. |
 | Network | None. The fork runs on an internal network with no route to the host, to ports the host publishes, or to the internet. |
 
-Postgres is dumped from an exported snapshot and Redis is saved with `BGSAVE`. Volumes are copied twice: once while the stack runs, then again while the other services are paused for a moment, so rows never point at files the copy does not have. The pause is reported as `freezeMs` and is limited by `--max-freeze` (10 s by default). If Bort is killed during the pause, a watchdog process resumes the paused containers.
+Postgres is dumped from an exported snapshot and Redis is saved with `BGSAVE`. Volumes are copied twice: once while the stack runs, then again while the other services are paused for a moment, so rows never point at files the copy does not have. The pause is reported as `freezeMs` and is limited by `--max-freeze` (10 s by default). If Bort is killed during the pause, a watchdog process resumes the paused containers. If the watchdog is killed too, the next fork command resumes them.
+
+Bort compares the roles, databases, settings, and the owners and grants of schemas, tables and routines with the original, and fails with `copy_incomplete`, naming what differs. It does not compare grants on the functions that a range type creates. It refuses a server before pausing anything when:
+
+- `POSTGRES_USER` is not a superuser, because it cannot read every role and database;
+- it is older than Postgres 11, or runs 16 or later and was first set up with a user other than `POSTGRES_USER`;
+- a database accepts no connections, the server has tablespaces of its own, or the built-in ones have grants or settings;
+- `ALTER SYSTEM` or `ALTER ROLE ALL` changed a setting; move it to the service's `command` in the compose file and reset it;
+- an extension belongs to another role, or is not at the version the image installs, because Postgres's dumps record neither;
+- fewer connections are free, besides those Postgres reserves, than twice the number of databases plus two, because the capture holds one per database;
+- the databases together have more tables than half the server's lock table holds (`max_locks_per_transaction` × `max_connections`), because the capture locks them all.
+
+While a capture reads Postgres, a statement that locks a whole table, such as `ALTER TABLE` or `TRUNCATE`, waits for it, and other queries on that table wait behind that statement. After about three seconds the capture stops with `capture_lock_timeout` and lets it through; fork again once it is done. `CREATE DATABASE` and `DROP DATABASE` can fail with "is being accessed by other users" while a capture runs.
+
+Bort does not copy or detect replication slots, or edits to `postgresql.conf` and `pg_hba.conf` inside the data volume. A fork starts with the image's own files plus the options in your compose file.
 
 A capture is prepared once and cloned for each fork, so several forks of one project share one capture. Release 1 clones by full copy: each fork takes about as much disk as the captured data, and Bort prints the size before cloning.
 

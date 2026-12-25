@@ -78,7 +78,9 @@ func (s *Scanner) Scan(ctx context.Context, opts source.ScanOptions) (manifest.M
 		if !s.DokployInventory && isDokployTargetContainer(container) {
 			continue
 		}
-		if container.Labels()["bort.fork"] != "" {
+		// Forks, and capture helpers a killed Bort left behind, which mount
+		// the source's volumes read-only.
+		if container.Labels()["bort.fork"] != "" || container.Labels()["bort.capture"] != "" {
 			continue
 		}
 		key, appName, platform := classifyContainer(container)

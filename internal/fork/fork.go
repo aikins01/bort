@@ -297,13 +297,16 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		capture := e.youngestCapture(sourceName, maxAge, time.Time{})
 		var lock *fileLock
 		if capture != nil && b.opts.State == StateAuto {
-			capture, lock, _ = e.lockReadyCapture(capture.ID)
+			capture, lock, err = e.lockReadyCapture(capture.ID)
 		}
 		if capture != nil && lock != nil {
 			b.capture, b.captureLock = capture, lock
 			state = StateInfo{Source: "capture", CaptureID: capture.ID, Level: "aligned"}
 		} else {
 			state = StateInfo{Source: "empty", Reason: fmt.Sprintf("no running compose project for %s and no capture newer than %s", b.path, maxAge)}
+			if err != nil {
+				state.Reason = fmt.Sprintf("no running compose project for %s, and its newest capture is unusable: %v", b.path, err)
+			}
 		}
 	}
 
@@ -495,6 +498,13 @@ func (e *Engine) lockReadyCapture(id string) (*CaptureRecord, *fileLock, error) 
 			return nil, nil, err
 		}
 		return nil, nil, refuse("capture_not_found", "no ready capture %s on this Docker engine; run `bort captures` to list them", id)
+	}
+	for _, store := range capture.Stores {
+		// Captures made before Bort copied whole servers hold one database.
+		if store.Kind == kindPostgres && len(store.Databases) == 0 {
+			lock.Release()
+			return nil, nil, refuse("capture_incomplete", "capture %s was made by an older Bort and may lack databases, roles and grants; start the source project and fork with --state live to take a new one", id)
+		}
 	}
 	return &capture, lock, nil
 }

@@ -82,6 +82,9 @@ type Engine struct {
 	watchdogArgs func(recordPath string) (string, []string)
 	// sleep waits between lock-timeout retries; tests replace it.
 	sleep func(context.Context, time.Duration) error
+	// monitorInterval is how often a capture looks for queries it blocks;
+	// tests shorten it.
+	monitorInterval time.Duration
 	// freezeHold keeps writers frozen this much longer, so integration
 	// tests can act mid-freeze. Set only by BORT_TEST_FREEZE_HOLD.
 	freezeHold time.Duration
@@ -136,17 +139,19 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 	if err := os.MkdirAll(engine.dir, 0o700); err != nil {
 		return nil, err
 	}
+	engine.reapFreezes(ctx, "")
 	return engine, nil
 }
 
 func newEngine(d docker, endpoint, id, stateDir string) *Engine {
 	return &Engine{
-		docker:   d,
-		endpoint: endpoint,
-		id:       id,
-		dir:      engineDir(stateDir, id),
-		progress: func(Event) {},
-		now:      time.Now,
+		docker:          d,
+		endpoint:        endpoint,
+		id:              id,
+		dir:             engineDir(stateDir, id),
+		progress:        func(Event) {},
+		now:             time.Now,
+		monitorInterval: time.Second,
 		sleep: func(ctx context.Context, d time.Duration) error {
 			select {
 			case <-ctx.Done():

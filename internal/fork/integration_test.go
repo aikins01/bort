@@ -284,6 +284,83 @@ func TestIntegrationForkIsAlignedIsolatedAndDiscardable(t *testing.T) {
 	})
 }
 
+func (s *stack) sql(database, script string) {
+	s.t.Helper()
+	cmd := exec.Command("docker", "exec", "-i", container(s.t, s.project, "db"), "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "app", "-d", database)
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		s.t.Fatalf("psql: %v\n%s", err, out)
+	}
+}
+
+func (s *stack) forkError(name string) Error {
+	s.t.Helper()
+	out, err := s.run(nil, "fork", ".", "--name", name, "--json")
+	var reply struct{ Error Error }
+	if json.Unmarshal(out, &reply) != nil || err == nil {
+		s.t.Fatalf("fork %s = %v %s, want a refusal", name, err, out)
+	}
+	return reply.Error
+}
+
+func TestIntegrationForkCopiesTheWholePostgresServer(t *testing.T) {
+	s := newStack(t)
+	s.sql("shop", `
+CREATE ROLE owner1;
+CREATE ROLE reporter LOGIN PASSWORD 'reporter-pw' CONNECTION LIMIT 3;
+GRANT owner1 TO reporter;
+ALTER ROLE reporter SET work_mem = '8MB';
+GRANT SELECT ON items TO reporter;
+CREATE DATABASE "odd = name" OWNER owner1;
+REVOKE CONNECT ON DATABASE "odd = name" FROM PUBLIC;
+ALTER DATABASE "odd = name" SET timezone = 'Africa/Accra';`)
+	// Postgres's dump tools get both of these wrong on their own: a dropped
+	// public schema and a read-only database.
+	s.sql("dbname='odd = name'", `CREATE SCHEMA core; CREATE TABLE core.a (i int); ALTER TABLE core.a OWNER TO owner1; INSERT INTO core.a VALUES (42); GRANT USAGE ON SCHEMA core TO reporter; DROP SCHEMA public;`)
+	s.sql("shop", `ALTER DATABASE "odd = name" SET default_transaction_read_only = on;`)
+	s.fork("it-server")
+	db := container(t, forkProject("it-server"), "db")
+	query := func(user, database, sql string) string {
+		return dockerOut(t, "exec", "-e", "PGPASSWORD=reporter-pw", db, "psql", "-X", "-At", "-h", "db", "-U", user, "-d", database, "-c", sql)
+	}
+	for _, check := range []struct{ user, database, sql, want string }{
+		{"reporter", "shop", "SELECT count(*) > 0 FROM items", "t"},
+		{"reporter", "shop", "SHOW work_mem", "8MB"},
+		{"reporter", "shop", "SELECT rolconnlimit FROM pg_roles WHERE rolname = 'reporter'", "3"},
+		{"reporter", "dbname='odd = name'", "SELECT i FROM core.a", "42"},
+		{"reporter", "dbname='odd = name'", "SELECT count(*) FROM pg_namespace WHERE nspname = 'public'", "0"},
+		{"reporter", "dbname='odd = name'", "SHOW timezone", "Africa/Accra"},
+		{"reporter", "shop", "SELECT pg_get_userbyid(datdba) || ' ' || has_database_privilege('public', oid, 'CONNECT') FROM pg_database WHERE datname = 'odd = name'", "owner1 false"},
+	} {
+		if got := query(check.user, check.database, check.sql); got != check.want {
+			t.Errorf("%s in the fork's %s = %q, want %q", check.sql, check.database, got, check.want)
+		}
+	}
+	if out, err := exec.Command("docker", "exec", "-e", "PGPASSWORD=reporter-pw", db, "psql", "-U", "reporter", "-d", "shop", "-c", "DELETE FROM items").CombinedOutput(); err == nil || !strings.Contains(string(out), "permission denied") {
+		t.Errorf("reporter could delete rows in the fork: %v %s", err, out)
+	}
+
+	s.sql("shop", `ALTER SYSTEM SET work_mem = '9MB';`)
+	if _, err := s.run(nil, "discard", "it-server", "--force-worktree"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.forkError("it-settings"); got.Code != "postgres_alter_system" || !strings.Contains(got.Message, "work_mem") {
+		t.Errorf("fork with an ALTER SYSTEM setting = %+v", got)
+	}
+	s.sql("shop", `ALTER SYSTEM RESET work_mem;`)
+	s.sql("shop", `CREATE EXTENSION hstore; CREATE ROLE dev CREATEDB; GRANT CREATE ON DATABASE shop TO dev; SET ROLE dev; CREATE EXTENSION citext;`)
+	if got := s.forkError("it-extension"); got.Code != "postgres_extension" || !strings.Contains(got.Message, "citext belongs to role dev") || strings.Contains(got.Message, "hstore") {
+		t.Errorf("fork with an extension another role owns = %+v", got)
+	}
+	s.sql("shop", `ALTER DATABASE "odd = name" ALLOW_CONNECTIONS false;`)
+	if got := s.forkError("it-closed"); got.Code != "postgres_closed_database" || !strings.Contains(got.Message, "odd = name") {
+		t.Errorf("fork with a closed database = %+v", got)
+	}
+	if state := dockerOut(t, "inspect", "-f", "{{.State.Status}}", container(t, s.project, "writer")); state != "running" {
+		t.Errorf("source writer is %s after a refusal", state)
+	}
+}
+
 func TestIntegrationWatchdogThawsWhenBortIsKilled(t *testing.T) {
 	s := newStack(t)
 	cmd := exec.Command(s.bort, "fork", ".", "--name", "it-kill", "--json", "--max-freeze", "30s")
@@ -339,6 +416,62 @@ func TestIntegrationLockContentionRetriesThenSucceeds(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "capture.lock-retry") {
 		t.Fatalf("the capture never had to retry; the lock holder did not overlap:\n%s", stderr.String())
+	}
+}
+
+// The app's queries on a table queue behind a schema change that waits for the
+// capture, so the capture must give way long before its dumps would finish.
+func TestIntegrationCaptureGivesWayToASchemaChange(t *testing.T) {
+	s := newStack(t)
+	cmd := exec.Command(s.bort, "fork", ".", "--name", "it-ddl", "--json", "--max-freeze", "40s")
+	cmd.Dir = s.repo
+	cmd.Env = append(os.Environ(), "BORT_STATE_DIR="+s.state, "BORT_TEST_FREEZE_HOLD=20s")
+	var stdout strings.Builder
+	cmd.Stdout = &stdout
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, container(t, s.project, "writer"), "paused", 60*time.Second)
+	s.sql("shop", "ALTER TABLE items ADD COLUMN extra int")
+	_ = cmd.Wait()
+	var reply struct{ Error Error }
+	if err := json.Unmarshal([]byte(stdout.String()), &reply); err != nil || reply.Error.Code != "capture_lock_timeout" {
+		t.Fatalf("fork during a schema change = %v %s, want capture_lock_timeout", err, stdout.String())
+	}
+}
+
+// A pg_dump keeps running in the container when Bort dies, and holds its
+// table locks until something ends it.
+func TestIntegrationKillingBortEndsItsRunningDump(t *testing.T) {
+	s := newStack(t)
+	s.sql("shop", "CREATE TABLE big AS SELECT i, repeat(md5(i::text), 8) AS pad FROM generate_series(1, 1500000) i")
+	cmd := exec.Command(s.bort, "fork", ".", "--name", "it-dump", "--json")
+	cmd.Dir = s.repo
+	cmd.Env = append(os.Environ(), "BORT_STATE_DIR="+s.state)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	db := container(t, s.project, "db")
+	sessions := func(where string) string {
+		return dockerOut(t, "exec", db, "psql", "-U", "app", "-d", "shop", "-Atc", "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND "+where)
+	}
+	for deadline := time.Now().Add(60 * time.Second); sessions("state = 'active' AND query LIKE 'COPY public.big %'") == "0"; {
+		if time.Now().After(deadline) {
+			t.Fatal("the capture never dumped the big table")
+		}
+	}
+	// A stopped client cannot finish, so only Bort's cleanup can end the dump.
+	dockerOut(t, "exec", db, "pkill", "-STOP", "pg_dump")
+	_ = cmd.Process.Signal(syscall.SIGKILL)
+	_ = cmd.Wait()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		left := sessions("(application_name LIKE 'bort-capture-%' OR query LIKE 'COPY public.big %')")
+		if left == "0" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s session(s) of the killed capture remain", left)
+		}
 	}
 }
 
