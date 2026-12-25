@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +26,26 @@ type fakeDocker struct {
 	failAt string
 	// lockTimeouts makes the first n LOCK TABLE statements time out.
 	lockTimeouts int
-	onPause      func()
+	// roleChanges makes the first n role listings after the thaw differ
+	// from the snapshot's.
+	roleChanges int
+	// lost is a line that lostFrom, one of the inventory queries, returns in
+	// the snapshot but not in the copy.
+	lostFrom, lost string
+	// unpauseErr is what every unpause fails with.
+	unpauseErr error
+	// server replaces what a healthy server answers to serverQuery.
+	server string
+	// identity replaces what it answers to identityQuery.
+	identity string
+	onPause  func()
+	onDump   func()
+	onEnd    func()
+	// newTable and newExtension appear between the locks and the snapshot.
+	newTable, newExtension bool
+	// blocked makes the monitor see a blocked query from the first
+	// dump on, and monitorDies makes its session fail to end the capture.
+	blocked, monitorDies bool
 }
 
 func (f *fakeDocker) record(entry string) {
@@ -51,6 +71,8 @@ func (f *fakeDocker) step(args []string) string {
 		return "helper"
 	case strings.Contains(joined, "rsync"):
 		return "rsync"
+	case strings.Contains(joined, "pg_dumpall"):
+		return "pg_dumpall"
 	case strings.Contains(joined, "pg_dump"):
 		return "pg_dump"
 	case strings.Contains(joined, "-prep"):
@@ -65,14 +87,42 @@ func (f *fakeDocker) Output(ctx context.Context, args ...string) ([]byte, error)
 	if step == "pause" && f.onPause != nil {
 		f.onPause()
 	}
+	if step == "pg_dump" && f.onDump != nil {
+		f.onDump()
+	}
+	if strings.Contains(strings.Join(args, " "), "pg_terminate_backend") {
+		f.record("end-sessions")
+	}
 	if step == f.failAt || step == "rsync" && f.failAt == "rsync2" && f.count("rsync") > 1 {
 		return nil, fmt.Errorf("injected failure at %s", step)
 	}
-	switch step {
-	case "helper":
+	if step == "unpause" && f.unpauseErr != nil {
+		return nil, f.unpauseErr
+	}
+	joined := strings.Join(args, " ")
+	switch {
+	case step == "helper":
 		return []byte("helper-id\n"), nil
-	case "cp":
-		return nil, nil
+	case strings.Contains(joined, serverQuery):
+		if f.server == "unreadable" {
+			return nil, errors.New("injected failure at serverQuery")
+		}
+		if f.server != "" {
+			return []byte(f.server), nil
+		}
+		return []byte("free|90\nlocks|3200\n"), nil
+	case strings.Contains(joined, identityQuery):
+		if f.identity != "" {
+			return []byte(f.identity), nil
+		}
+		return []byte("true|170000\n"), nil
+	case strings.Contains(joined, databasesQuery):
+		return []byte("template1\nshop\n"), nil
+	case f.lost != "" && strings.Contains(joined, f.lostFrom) && strings.Contains(joined, " db-id "):
+		return []byte(f.lost + "\n"), nil
+	case strings.Contains(joined, rolesQuery) && f.roleChanges > 0:
+		f.roleChanges--
+		return []byte("role new\n"), nil
 	}
 	return nil, nil
 }
@@ -104,6 +154,7 @@ func (f *fakeDocker) session(ctx context.Context, args ...string) (lineSession, 
 // the echoed marker.
 type fakePsql struct {
 	f       *fakeDocker
+	began   bool
 	pending []string
 	stderr  string
 	closed  bool
@@ -111,8 +162,31 @@ type fakePsql struct {
 
 func (p *fakePsql) Send(text string) error {
 	lines := strings.Split(strings.TrimSpace(text), "\n")
-	sql, marker := lines[0], strings.TrimPrefix(lines[len(lines)-1], `\echo `)
+	sql, marker := strings.Join(lines[:len(lines)-1], "\n"), strings.TrimPrefix(lines[len(lines)-1], `\echo `)
+	// The first SELECT in the transaction takes the snapshot, so it must be
+	// the export during the freeze.
+	if p.began && strings.Contains(sql, "SELECT") {
+		if !strings.HasPrefix(sql, "SELECT pg_export_snapshot()") {
+			p.f.t.Errorf("a query took the snapshot before the freeze: %s", sql)
+		}
+		p.began = false
+	}
 	switch {
+	case strings.Contains(sql, "pg_blocking_pids"):
+		count := "0"
+		if p.f.blocked && p.f.count("pg_dump") > 0 {
+			count = "1"
+		}
+		p.pending = append(p.pending, count)
+	case strings.HasPrefix(sql, "SELECT pg_terminate_backend"):
+		p.f.record("monitor-ends-sessions")
+		if p.f.onEnd != nil {
+			p.f.onEnd()
+		}
+		if p.f.monitorDies {
+			p.closed = true
+			return nil
+		}
 	case strings.HasPrefix(sql, "LOCK TABLE"):
 		p.f.record("lock")
 		if p.f.lockTimeouts > 0 {
@@ -121,10 +195,19 @@ func (p *fakePsql) Send(text string) error {
 			p.closed = true
 			return nil
 		}
-	case strings.HasPrefix(sql, "SELECT pg_backend_pid()"):
-		p.pending = append(p.pending, "4242")
-	case strings.Contains(sql, "FROM pg_class"):
+	case p.f.lost != "" && strings.HasPrefix(sql, strings.TrimSpace(p.f.lostFrom)):
+		p.pending = append(p.pending, p.f.lost)
+	case strings.HasPrefix(sql, databasesQuery):
+		p.pending = append(p.pending, "template1", "shop")
+	case strings.HasPrefix(sql, strings.TrimSpace(extensionsQuery)):
+		if p.f.newExtension && p.f.count("pause") > 0 {
+			p.pending = append(p.pending, "citext belongs to role dev")
+		}
+	case strings.HasPrefix(sql, "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class"):
 		p.pending = append(p.pending, "public.items")
+		if p.f.newTable && p.f.count("pause") > 0 {
+			p.pending = append(p.pending, "public.newer")
+		}
 	case strings.HasPrefix(sql, "SELECT pg_export_snapshot()"):
 		p.f.record("export")
 		if p.f.failAt == "export" {
@@ -135,6 +218,7 @@ func (p *fakePsql) Send(text string) error {
 		p.pending = append(p.pending, "00000003-0000001B-1|0/1A2B3C")
 	case strings.HasPrefix(sql, "BEGIN"):
 		p.f.record("begin")
+		p.began = true
 	case strings.HasPrefix(sql, "COMMIT"):
 		p.f.record("commit")
 	}
@@ -199,7 +283,7 @@ func TestCaptureLocksAndRecordsBeforePause(t *testing.T) {
 			var record FreezeRecord
 			if strings.HasSuffix(entry.Name(), ".json") && readJSON(e.dir+"/freezes/"+entry.Name(), &record) == nil {
 				recordSeen = record.WatchdogPID > 0 && len(record.Containers) == 1 && record.Containers[0] == "writer-id" &&
-					len(record.Backends) == 1 && record.Backends[0].PID == 4242 && strings.HasPrefix(record.Backends[0].ApplicationName, "bort-capture-")
+					len(record.Backends) == 1 && record.Backends[0].Container == "db-id" && strings.HasPrefix(record.Backends[0].ApplicationName, "bort-capture-")
 			}
 		}
 	}
@@ -211,7 +295,7 @@ func TestCaptureLocksAndRecordsBeforePause(t *testing.T) {
 	if !recordSeen {
 		t.Fatalf("no complete freeze record with the watchdog PID existed when writers were paused")
 	}
-	order := []string{"helper", "rsync", "begin", "lock", "pause", "export", "rsync", "unpause", "pg_dump", "commit", "prepare"}
+	order := []string{"helper", "rsync", "begin", "lock", "begin", "lock", "pause", "export", "export", "rsync", "unpause", "pg_dumpall", "pg_dump", "commit", "pg_dump", "commit", "prepare"}
 	last := -1
 	for _, step := range order {
 		next := indexOf(log[last+1:], step)
@@ -230,7 +314,7 @@ func TestCaptureLocksAndRecordsBeforePause(t *testing.T) {
 }
 
 func TestCaptureUnpausesOnEveryErrorAfterPause(t *testing.T) {
-	for _, failAt := range []string{"pause", "export", "rsync2", "pg_dump"} {
+	for _, failAt := range []string{"pause", "export", "rsync2", "pg_dumpall", "pg_dump"} {
 		t.Run(failAt, func(t *testing.T) {
 			d := &fakeDocker{t: t, failAt: failAt}
 			e := testEngine(t, d)
@@ -245,8 +329,13 @@ func TestCaptureUnpausesOnEveryErrorAfterPause(t *testing.T) {
 			if d.count("unpause") != 1 {
 				t.Fatalf("unpause ran %d times: %v", d.count("unpause"), log)
 			}
-			if closeAt := indexOf(log, "psql-close"); closeAt < 0 && failAt != "export" {
-				t.Fatalf("the capture's Postgres session was left open: %v", log)
+			// The fake counts a session that dies at the export as closed.
+			want := d.count("psql-open")
+			if failAt == "export" {
+				want--
+			}
+			if d.count("psql-close") != want {
+				t.Fatalf("a Postgres session of the capture was left open: %v", log)
 			}
 		})
 	}
@@ -356,6 +445,231 @@ func TestCaptureKeepsTheFreezeRecordWhenUnpauseFails(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("the freeze record was removed although a writer may still be paused; nothing could thaw it later")
+	}
+}
+
+func freezeRecords(e *Engine) []string {
+	records, _ := filepath.Glob(e.dir + "/freezes/*.json")
+	return records
+}
+
+func TestCaptureFailsButLeavesNoFreezeRecordWhenAWriterIsGone(t *testing.T) {
+	for _, message := range []string{"Error response from daemon: No such container: writer-id", "Error response from daemon: Container writer-id is not paused"} {
+		e := testEngine(t, &fakeDocker{t: t, unpauseErr: errors.New(message)})
+		_, _, err := e.capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second})
+		var forkErr *Error
+		if !errors.As(err, &forkErr) || forkErr.Code != "writer_not_frozen" || !strings.Contains(err.Error(), "writer") {
+			t.Fatalf("%s: capture = %v, want writer_not_frozen: the writer may have written during the copy", message, err)
+		}
+		if left := freezeRecords(e); len(left) != 0 {
+			t.Fatalf("%s: freeze record left although nothing is paused: %v", message, left)
+		}
+	}
+}
+
+func TestReapKeepsARecordUntilNothingIsPaused(t *testing.T) {
+	d := &fakeDocker{t: t, unpauseErr: errors.New("Cannot connect to the Docker daemon")}
+	e := testEngine(t, d)
+	if err := writeJSONAtomic(e.freezePath("c-old"), FreezeRecord{APIVersion: freezeAPIVersion, CaptureID: "c-old", SourceProject: "shop", Containers: []string{"writer-id"}}); err != nil {
+		t.Fatal(err)
+	}
+	e.reapFreezes(context.Background(), "")
+	if len(freezeRecords(e)) != 1 {
+		t.Fatal("the record was removed although the writer may still be paused")
+	}
+	d.unpauseErr = nil
+
+	// Another capture of shop may have frozen the same writer.
+	held, err := tryLock(e.lockPath("source-shop"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := d.count("unpause")
+	e.reapFreezes(context.Background(), "")
+	e.reapFreezes(context.Background(), "other")
+	if d.count("unpause") != before || len(freezeRecords(e)) != 1 {
+		t.Fatal("reaped a record while another capture held its source lock")
+	}
+	e.reapFreezes(context.Background(), "shop")
+	if d.count("unpause") != before+1 || len(freezeRecords(e)) != 0 {
+		t.Fatalf("the lock holder did not reap its own source's record: %v", freezeRecords(e))
+	}
+	held.Release()
+
+	d.unpauseErr = errors.New("Error response from daemon: No such container: writer-id")
+	if err := writeJSONAtomic(e.freezePath("c-gone"), FreezeRecord{APIVersion: freezeAPIVersion, CaptureID: "c-gone", SourceProject: "shop", Containers: []string{"writer-id"}}); err != nil {
+		t.Fatal(err)
+	}
+	e.reapFreezes(context.Background(), "")
+	if len(freezeRecords(e)) != 0 {
+		t.Fatal("a record for a removed container was kept")
+	}
+}
+
+func TestReapKeepsARecordUntilItsSessionsEnd(t *testing.T) {
+	d := &fakeDocker{t: t, failAt: "container"}
+	e := testEngine(t, d)
+	record := FreezeRecord{APIVersion: freezeAPIVersion, CaptureID: "c-old", SourceProject: "shop", Backends: []BackendSession{{Container: "db-id", ApplicationName: "bort-capture-c-old"}}}
+	if err := writeJSONAtomic(e.freezePath("c-old"), record); err != nil {
+		t.Fatal(err)
+	}
+	e.reapFreezes(context.Background(), "")
+	if len(freezeRecords(e)) != 1 {
+		t.Fatal("the record was removed although the capture's sessions may still hold locks")
+	}
+	d.failAt = ""
+	e.reapFreezes(context.Background(), "")
+	if len(freezeRecords(e)) != 0 {
+		t.Fatal("the record outlived the sessions it names")
+	}
+}
+
+func TestCaptureRefusesAServerItCannotCopyInFull(t *testing.T) {
+	for code, server := range map[string]string{
+		"postgres_tablespace":      "free|90\ntablespace|fast\n",
+		"postgres_closed_database": "free|90\nclosed|archive\n",
+		"postgres_alter_system":    "free|90\naltersystem|work_mem\n",
+		"postgres_alter_role_all":  "free|90\nallroles|work_mem\n",
+		"postgres_first_user":      "free|90\nbootstrap|postgres\n",
+		// The fake server has two databases, so five connections are too few.
+		"postgres_connections": "free|5\n",
+		// Each has one table, so one lock is too few.
+		"postgres_locks": "free|90\nlocks|1\n",
+	} {
+		d := &fakeDocker{t: t, server: server}
+		_, _, err := testEngine(t, d).capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second})
+		var forkErr *Error
+		if !errors.As(err, &forkErr) || forkErr.Code != code || d.count("pause") != 0 {
+			t.Errorf("capture = %v after %d freezes, want %s before any freeze", err, d.count("pause"), code)
+		}
+	}
+}
+
+func TestCaptureRefusesAnUnsupportedUserOrVersion(t *testing.T) {
+	for identity, code := range map[string]string{
+		"false|170000\n": "postgres_not_superuser",
+		"true|100023\n":  "postgres_version",
+		"true|90624\n":   "postgres_version",
+	} {
+		// serverQuery fails on such a server, so the refusal must come first.
+		d := &fakeDocker{t: t, identity: identity, server: "unreadable"}
+		_, _, err := testEngine(t, d).capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second})
+		var forkErr *Error
+		if !errors.As(err, &forkErr) || forkErr.Code != code || d.count("pause") != 0 {
+			t.Errorf("capture of a server answering %q = %v, want %s", identity, err, code)
+		}
+	}
+}
+
+func TestCaptureEndsItsSessionsWhenItBlocksTheApp(t *testing.T) {
+	for _, monitorDies := range []bool{false, true} {
+		d := &fakeDocker{t: t, blocked: true, monitorDies: monitorDies}
+		e := testEngine(t, d)
+		e.monitorInterval = time.Millisecond
+		// With no free connection on the server only the monitor's own
+		// session can end the others.
+		ended := "monitor-ends-sessions"
+		if monitorDies {
+			ended = "end-sessions"
+		}
+		d.failAt = "pg_dump"
+		d.onDump = func() {
+			for deadline := time.Now().Add(5 * time.Second); d.count(ended) == 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Errorf("monitorDies=%v: nothing ended the capture's sessions", monitorDies)
+					return
+				}
+			}
+		}
+		_, _, err := e.capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second})
+		var forkErr *Error
+		if !errors.As(err, &forkErr) || forkErr.Code != "capture_lock_timeout" {
+			t.Errorf("monitorDies=%v: capture that blocked the app = %v, want capture_lock_timeout", monitorDies, err)
+		}
+	}
+}
+
+func TestFailedDumpEndsItsSessionsBeforeForgettingThem(t *testing.T) {
+	d := &fakeDocker{t: t, failAt: "pg_dump"}
+	e := testEngine(t, d)
+	d.onDump = func() {
+		var record FreezeRecord
+		if records := freezeRecords(e); len(records) != 1 || readJSON(records[0], &record) != nil || len(record.Containers) != 0 || len(record.Backends) != 1 {
+			t.Errorf("freeze record during the dump = %+v, want the open sessions and no thawed writer", record)
+		}
+	}
+	d.onEnd = func() {
+		if len(freezeRecords(e)) != 1 {
+			t.Error("the freeze record was removed before the sessions ended; if Bort dies in between, nothing ends them")
+		}
+	}
+	if _, _, err := e.capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second}); err == nil {
+		t.Fatal("capture succeeded despite a failed dump")
+	}
+	if dumps, _ := filepath.Glob(e.dir + "/captures/*/*.dump"); len(dumps) != 0 {
+		t.Errorf("the failed dump still takes up disk: %v", dumps)
+	}
+	if d.count("monitor-ends-sessions") != 1 || len(freezeRecords(e)) != 0 {
+		t.Fatalf("a pg_dump may still hold its locks: %v", d.entries())
+	}
+}
+
+func TestFailedDumpKeepsTheRecordWhenItsSessionsStay(t *testing.T) {
+	d := &fakeDocker{t: t, failAt: "pg_dump", monitorDies: true}
+	e := testEngine(t, d)
+	// By the time the fallback connects, Docker fails too.
+	d.onEnd = func() { d.failAt = "container" }
+	if _, _, err := e.capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second}); err == nil {
+		t.Fatal("capture succeeded despite a failed dump")
+	}
+	if len(freezeRecords(e)) != 1 {
+		t.Fatal("the record was removed although a pg_dump may still hold its locks")
+	}
+}
+
+func TestCaptureRetriesWhenATableEscapedItsLocks(t *testing.T) {
+	d := &fakeDocker{t: t, newTable: true}
+	_, _, err := testEngine(t, d).capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second})
+	// The retry sees the table from the start, so it gets past the check.
+	if d.count("pause") != 2 || errors.Is(err, errServerChanged) {
+		t.Fatalf("capture with a table made after the locks = %v after %d freezes, want one retry", err, d.count("pause"))
+	}
+}
+
+func TestCaptureChecksExtensionsAgainInTheSnapshot(t *testing.T) {
+	d := &fakeDocker{t: t, newExtension: true}
+	_, _, err := testEngine(t, d).capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second})
+	var forkErr *Error
+	if !errors.As(err, &forkErr) || forkErr.Code != "postgres_extension" || d.count("pause") != 1 {
+		t.Fatalf("capture with an extension made after the check = %v after %d freezes, want the retry to refuse it", err, d.count("pause"))
+	}
+}
+
+func TestCaptureRefusesACopyThatDiffersFromTheSource(t *testing.T) {
+	for lost, query := range map[string]string{
+		"relation app.orders (owner=app)":     objectsQuery,
+		"role reporter (super=f)":             rolesQuery,
+		"database analytics (owner=reporter)": databaseDetailsQuery,
+	} {
+		d := &fakeDocker{t: t, lostFrom: query, lost: lost}
+		_, _, err := testEngine(t, d).capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second})
+		var forkErr *Error
+		if !errors.As(err, &forkErr) || forkErr.Code != "copy_incomplete" || !strings.Contains(err.Error(), "missing "+lost) {
+			t.Errorf("capture whose copy lacks %s = %v, want copy_incomplete naming it", lost, err)
+		}
+	}
+}
+
+func TestCaptureRetriesOnceWhenRolesChange(t *testing.T) {
+	d := &fakeDocker{t: t, failAt: "prepare", roleChanges: 1}
+	if _, _, err := testEngine(t, d).capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second}); err == nil || !strings.Contains(err.Error(), "prepare") {
+		t.Fatalf("capture after one role change = %v, want the retry to reach prepare", err)
+	}
+	d = &fakeDocker{t: t, roleChanges: 2}
+	_, _, err := testEngine(t, d).capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second})
+	var forkErr *Error
+	if !errors.As(err, &forkErr) || forkErr.Code != "postgres_changed" || d.count("pause") != 2 {
+		t.Fatalf("capture while roles keep changing = %v after %d freezes", err, d.count("pause"))
 	}
 }
 

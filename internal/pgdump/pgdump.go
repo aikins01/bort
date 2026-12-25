@@ -134,7 +134,7 @@ func StagePgpass(ctx context.Context, runner dockerrun.Runner, containerID, host
 func WaitReady(ctx context.Context, runner dockerrun.Runner, containerID string, creds Creds, timeout, delay time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
-		args := []string{"exec", containerID, "pg_isready", "-q", "-h", "127.0.0.1", "-U", creds.User, "-d", creds.Database}
+		args := []string{"exec", containerID, "pg_isready", "-q", "-h", "127.0.0.1", "-U", creds.User, "-d", ConnArg(creds.Database)}
 		if err := runner.Run(ctx, nil, nil, args...); err == nil {
 			return nil
 		}
@@ -167,11 +167,9 @@ func withPgpass(ctx context.Context, runner dockerrun.Runner, containerID, pgpas
 	return append(args, "-e", "PGPASSFILE="+path), done, nil
 }
 
-// Dump writes a custom-format dump of creds.Database to w. A non-empty
-// snapshot is an exported snapshot ID; pg_dump then reads exactly the data
-// that snapshot saw, and the exporting transaction must stay open until Dump
-// returns.
-func Dump(ctx context.Context, runner dockerrun.Runner, containerID string, creds Creds, snapshot, pgpassDir string, w io.Writer) error {
+// Dump writes a custom-format dump of creds.Database to w, without owners or
+// grants, so it restores into a server with other roles.
+func Dump(ctx context.Context, runner dockerrun.Runner, containerID string, creds Creds, pgpassDir string, w io.Writer) error {
 	args, done, err := withPgpass(ctx, runner, containerID, pgpassDir, creds, []string{"exec"})
 	if err != nil {
 		return err
@@ -182,9 +180,6 @@ func Dump(ctx context.Context, runner dockerrun.Runner, containerID string, cred
 		"-d", creds.Database,
 		"-Fc", "--no-owner", "--no-acl",
 	)
-	if snapshot != "" {
-		args = append(args, "--snapshot="+snapshot)
-	}
 	return runner.Run(ctx, nil, w, args...)
 }
 

@@ -17,7 +17,11 @@ import (
 // prepare turns each captured store into a sealed volume that a fork starts
 // from directly, once per capture rather than once per fork. Afterwards
 // capture volumes are only mounted read-only, and only by helpers.
-func (e *Engine) prepare(ctx context.Context, src *sourceProject, record *CaptureRecord, rediss []*redisCapture) error {
+func (e *Engine) prepare(ctx context.Context, src *sourceProject, record *CaptureRecord, pgs []*pgCapture, rediss []*redisCapture) error {
+	inventories := map[string]pgInventory{}
+	for _, pg := range pgs {
+		inventories[pg.service.Name] = pg.inventory
+	}
 	redisByService := map[string]*redisCapture{}
 	for _, rc := range rediss {
 		redisByService[rc.service.Name] = rc
@@ -28,7 +32,7 @@ func (e *Engine) prepare(ctx context.Context, src *sourceProject, record *Captur
 		var err error
 		switch store.Kind {
 		case kindPostgres:
-			err = e.preparePostgres(ctx, record.ID, service, store)
+			err = e.preparePostgres(ctx, record.ID, service, store, inventories[store.Service])
 		case kindRedis:
 			err = e.prepareRedis(ctx, record.ID, service, store, redisByService[store.Service])
 		}
@@ -39,11 +43,11 @@ func (e *Engine) prepare(ctx context.Context, src *sourceProject, record *Captur
 	return nil
 }
 
-// preparePostgres restores the dump into a new data volume with the source's
-// own image, checkpoints, and stops the server cleanly. Forks then start
-// without crash recovery, and without init scripts, because the data
-// directory is not empty.
-func (e *Engine) preparePostgres(ctx context.Context, captureID string, service *sourceService, store CaptureStore) error {
+// preparePostgres restores the roles and every database into a new data
+// volume with the source's own image, checkpoints, and stops the server
+// cleanly. Forks then start without crash recovery, and without init scripts,
+// because the data directory is not empty.
+func (e *Engine) preparePostgres(ctx context.Context, captureID string, service *sourceService, store CaptureStore, inventory pgInventory) error {
 	labels := map[string]string{labelCapture: captureID}
 	if err := e.createVolume(ctx, store.Capture, labels); err != nil {
 		return err
@@ -65,15 +69,10 @@ func (e *Engine) preparePostgres(ctx context.Context, captureID string, service 
 	if err := pgdump.WaitReady(ctx, e.docker, container, creds, 2*time.Minute, 500*time.Millisecond); err != nil {
 		return err
 	}
-	dump, err := os.Open(store.Dump)
-	if err != nil {
+	if err := e.restoreServer(ctx, container, creds, store, inventory); err != nil {
 		return err
 	}
-	defer dump.Close()
-	if err := pgdump.Restore(ctx, e.docker, container, creds, e.dir, pgdump.RestoreOptions{}, dump); err != nil {
-		return fmt.Errorf("restore the dump: %w", err)
-	}
-	if _, err := e.docker.Output(ctx, "exec", container, "psql", "-X", "-q", "-U", creds.User, "-d", creds.Database, "-c", "CHECKPOINT"); err != nil {
+	if _, err := pgdump.Query(ctx, e.docker, container, creds, e.dir, "CHECKPOINT"); err != nil {
 		return fmt.Errorf("checkpoint: %w", err)
 	}
 	if _, err := e.docker.Output(ctx, "stop", "-t", "120", container); err != nil {

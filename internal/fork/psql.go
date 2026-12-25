@@ -11,6 +11,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/aikins01/bort/internal/dockerrun"
 )
@@ -60,6 +61,9 @@ func (p *processSession) ReadLine() (string, error) {
 
 func (p *processSession) Close() error {
 	_ = p.stdin.Close()
+	// A docker client does not exit while its daemon hangs.
+	timer := time.AfterFunc(endSessionsTimeout, func() { _ = p.cmd.Process.Kill() })
+	defer timer.Stop()
 	return p.cmd.Wait()
 }
 
