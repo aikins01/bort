@@ -56,6 +56,7 @@
         "fork": null,
         "ingress": null
       },
+      "platform": "linux/amd64",
       "ports": [
         {
           "host_ip": "127.0.0.1",
@@ -191,10 +192,6 @@
       ]
     },
     "writer": {
-      "build": {
-        "context": "/work/tree",
-        "dockerfile_inline": "FROM alpine:3\nRUN apk add --no-cache postgresql17-client\n"
-      },
       "command": [
         "psql -q -c 'create table if not exists items (id text primary key, at timestamptz default now())'\nwhile true; do\n  id=$$(date +%s%N)\n  echo \"$$id\" \u003e /uploads/$$id.tmp \u0026\u0026 mv /uploads/$$id.tmp /uploads/$$id\n  psql -q -c \"insert into items(id) values ('$$id')\"\n  printf 'SADD items %s\\r\\nQUIT\\r\\n' \"$$id\" | nc cache 6379 \u003e/dev/null\ndone\n"
       ],
@@ -214,7 +211,7 @@
         "PGPASSWORD": "secret",
         "PGUSER": "app"
       },
-      "image": "bort-fork-try-checkout-writer",
+      "image": "bort-fork-try-checkout:writer",
       "labels": {
         "bort.fork": "try-checkout",
         "bort.fork.source-project": "bortshop",
@@ -224,6 +221,7 @@
       "networks": {
         "fork": null
       },
+      "pull_policy": "never",
       "restart": "no",
       "volumes": [
         {

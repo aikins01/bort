@@ -38,6 +38,52 @@ func newRepo(t *testing.T) string {
 	return realPath(repo)
 }
 
+// A fork must read what a link leads to, even where the worktree has no such
+// file. Paths can overlap, and nothing outside the worktree may change.
+func TestCopyIgnoredFollowsLinks(t *testing.T) {
+	repo, wt := newRepo(t), filepath.Join(t.TempDir(), "worktree")
+	// The worktree gets this link, and git no longer tracks it here.
+	venv := t.TempDir()
+	os.WriteFile(filepath.Join(venv, "mine"), []byte("mine"), 0o600)
+	os.Symlink(venv, filepath.Join(repo, "venv"))
+	os.Symlink(venv, filepath.Join(repo, "dir"))
+	os.WriteFile(filepath.Join(repo, "tracked.env"), []byte("committed"), 0o600)
+	os.WriteFile(filepath.Join(repo, "dropped.env"), []byte("committed"), 0o600)
+	runGit(t, repo, "add", "venv", "dir", "tracked.env", "dropped.env")
+	runGit(t, repo, "commit", "-qm", "files")
+	runGit(t, repo, "rm", "-q", "--cached", "venv", "dropped.env")
+	os.WriteFile(filepath.Join(repo, "dropped.env"), []byte("current"), 0o600)
+	os.Remove(filepath.Join(repo, "dir"))
+	os.Mkdir(filepath.Join(repo, "dir"), 0o755)
+	os.WriteFile(filepath.Join(repo, "dir", "mine"), []byte("secret"), 0o600)
+	os.WriteFile(filepath.Join(repo, "tracked.env"), []byte("uncommitted"), 0o600)
+	os.Symlink(filepath.Join(repo, "tracked.env"), filepath.Join(repo, "local.env"))
+	os.Symlink("local.env", filepath.Join(repo, "chain.env"))
+	if _, err := addWorktree(context.Background(), repo, wt, "try"); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(repo, "..", "shared.env"), []byte("outside"), 0o600)
+	os.Symlink("../shared.env", filepath.Join(repo, ".env"))
+	os.Mkdir(filepath.Join(repo, "conf"), 0o755)
+	os.WriteFile(filepath.Join(repo, "conf", "app.env"), []byte("inside"), 0o400)
+	os.Symlink("../../shared.env", filepath.Join(repo, "conf", "linked"))
+	os.Symlink("conf/app.env", filepath.Join(repo, "next"))
+	os.Symlink("next", filepath.Join(repo, "first"))
+	os.Symlink("nowhere", filepath.Join(repo, "broken"))
+	var paths []string
+	for _, name := range []string{".env", "first", "broken", "local.env", "chain.env", "dropped.env", "venv", "dir/mine", "conf/app.env", "conf/linked", "conf"} {
+		paths = append(paths, filepath.Join(repo, name))
+	}
+	if _, err := copyIgnored(context.Background(), repo, wt, paths); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{".env": "outside", "first": "inside", "local.env": "committed", "chain.env": "committed", "dropped.env": "current", "conf/app.env": "inside", "conf/linked": "outside", "venv/mine": "mine"} {
+		if data, err := os.ReadFile(filepath.Join(wt, name)); err != nil || string(data) != want {
+			t.Errorf("%s in the worktree = %q, %v, want %q", name, data, err, want)
+		}
+	}
+}
+
 func TestDiscardRulesKeepWorkThatExistsNowhereElse(t *testing.T) {
 	ctx := context.Background()
 	repo := newRepo(t)

@@ -5,6 +5,7 @@ package fork
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -56,7 +57,21 @@ type sourceService struct {
 func (e *Engine) scan(ctx context.Context) (manifest.Manifest, error) {
 	scanner := localdocker.NewScanner()
 	scanner.Host = e.endpoint
-	return scanner.Scan(ctx, source.ScanOptions{IncludeEnvValues: true})
+	scanner.SkipVolumeSizes = true
+	// The scan lists every container and volume and then inspects them, and
+	// fails if one is removed in between, as those of other forks often are.
+	for attempt := 1; ; attempt++ {
+		m, err := scanner.Scan(ctx, source.ScanOptions{IncludeEnvValues: true})
+		for _, warning := range m.Warnings {
+			// Without volumes, writers outside the project go unnoticed.
+			if err == nil && warning.Code == "docker.volume_inspect_failed" && strings.Contains(strings.ToLower(warning.Message), "no such") {
+				err = errors.New(warning.Message)
+			}
+		}
+		if err == nil || attempt == 10 || !strings.Contains(strings.ToLower(err.Error()), "no such") {
+			return m, err
+		}
+	}
 }
 
 // findProjects returns the compose projects in m whose working directory is
@@ -235,8 +250,13 @@ func (s *sourceService) mountTargetFor(path string) string {
 // renderedCompose is `docker compose config --format json`.
 type renderedCompose map[string]any
 
-func (e *Engine) renderCompose(ctx context.Context, project, workingDir string, configFiles, envFiles []string) (renderedCompose, error) {
+// renderCompose renders the project's services, and with profiles also those
+// behind a profile that is not active.
+func (e *Engine) renderCompose(ctx context.Context, project, workingDir string, configFiles, envFiles []string, profiles bool) (renderedCompose, error) {
 	args := composeArgs(project, workingDir, configFiles, envFiles)
+	if profiles {
+		args = append(args, "--profile", "*")
+	}
 	out, err := e.docker.Output(ctx, append(args, "config", "--format", "json")...)
 	if err != nil {
 		return nil, fmt.Errorf("render compose project %s: %w", project, err)

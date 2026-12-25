@@ -957,6 +957,31 @@ func TestPruneOrphansKeepsACaptureAForkStartedUsing(t *testing.T) {
 	}
 }
 
+func TestDiscardLeavesAForkThatIsBeingCreated(t *testing.T) {
+	e := testEngine(t, &fakeDocker{t: t})
+	lock, err := e.lockFork("try")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSONAtomic(e.forkRecordPath("try"), ForkRecord{APIVersion: forkAPIVersion, Name: "try", Endpoint: e.endpoint}); err != nil {
+		t.Fatal(err)
+	}
+	var forkErr *Error
+	if _, err := e.Discard(context.Background(), "try", false); !errors.As(err, &forkErr) || forkErr.Code != "fork_busy" {
+		t.Fatalf("discard during creation = %v, want fork_busy", err)
+	}
+	if _, ok, _ := e.readFork("try"); !ok {
+		t.Fatal("discard removed a fork that is being created")
+	}
+	if _, err := e.Fork(context.Background(), ForkOptions{Name: "try", Path: t.TempDir()}); !errors.As(err, &forkErr) || forkErr.Code != "fork_busy" {
+		t.Fatalf("second fork during creation = %v, want fork_busy", err)
+	}
+	lock.Release()
+	if _, err := e.Discard(context.Background(), "try", false); err != nil {
+		t.Fatalf("discard after creation ended: %v", err)
+	}
+}
+
 func TestDiscardReportsACaptureItCouldNotRemove(t *testing.T) {
 	d := &volumeDocker{fakeDocker: &fakeDocker{t: t}, owners: map[string]string{"c-1": ""}, inUse: "c-1"}
 	e := testEngine(t, d)
