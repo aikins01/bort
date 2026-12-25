@@ -16,8 +16,8 @@ type rewritePlan struct {
 	SourceProject string
 	// Services are the source services the fork runs.
 	Services []string
-	// Images pins a service to a local image ID; services not listed keep
-	// their own definition.
+	// Images pins a service to a local image, by ID or by the fork's own
+	// tag; services not listed keep their own definition.
 	Images map[string]string
 	// Volumes maps each compose volume key to the fork volume replacing it.
 	Volumes map[string]string
@@ -31,6 +31,8 @@ type rewritePlan struct {
 	// DockerSockets are the host paths of the Docker sockets; no bind may
 	// expose them, even through a parent directory.
 	DockerSockets []string
+	// Platform is the engine's own, for the ingress.
+	Platform string
 }
 
 type storeMount struct {
@@ -144,10 +146,6 @@ func rewriteService(name string, service map[string]any, include map[string]bool
 		service["image"] = image
 		service["pull_policy"] = "never"
 		delete(service, "build")
-	} else if _, builds := service["build"]; builds {
-		// Building would retag the source's image name; give the fork's
-		// build its own tag.
-		service["image"] = forkProject(plan.Fork) + "-" + name
 	}
 	service["restart"] = "no"
 	if deploy, ok := service["deploy"].(map[string]any); ok {
@@ -387,7 +385,9 @@ func ingressDefinition(plan rewritePlan) map[string]any {
 	labels[labelService] = ingressService
 	labels["traefik.enable"] = "false"
 	return map[string]any{
-		"image":    traefikImage,
+		"image": traefikImage,
+		// The project's env file may set DOCKER_DEFAULT_PLATFORM.
+		"platform": plan.Platform,
 		"command":  command,
 		"ports":    ports,
 		"networks": map[string]any{forkNetwork: nil, ingressNetwork: nil},

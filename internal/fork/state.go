@@ -21,8 +21,9 @@ const (
 	freezeAPIVersion  = "bort.freeze/v1alpha1"
 )
 
-// Docker labels are the source of truth for what a fork owns; records are an
-// index that can be rebuilt from them.
+// Docker is the source of truth for what a fork owns; records are an index
+// that can be rebuilt from it. Labels mark everything but the images built for
+// a fork, which are found by name (see forkImages).
 const (
 	labelFork          = "bort.fork"
 	labelForkCapture   = "bort.fork.capture"

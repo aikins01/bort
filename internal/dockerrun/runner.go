@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/aikins01/bort/internal/dockercli"
 )
@@ -32,6 +33,8 @@ type Local struct {
 	Dir string
 }
 
+const composeStopTimeout = 10 * time.Second
+
 func (l Local) command(ctx context.Context, args []string) *exec.Cmd {
 	path := l.Path
 	if path == "" {
@@ -40,6 +43,18 @@ func (l Local) command(ctx context.Context, args []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = dockercli.EndpointEnvironment(os.Environ(), l.Host)
 	cmd.Dir = l.Dir
+	if len(args) > 0 && args[0] == "compose" {
+		// Compose is a separate process that docker starts. Killing docker
+		// can leave it running with its output still open, and Wait would
+		// then never return, so let docker stop it first.
+		cmd.Cancel = func() error {
+			if cmd.Process.Signal(os.Interrupt) != nil {
+				return cmd.Process.Kill()
+			}
+			return nil
+		}
+		cmd.WaitDelay = composeStopTimeout
+	}
 	return cmd
 }
 

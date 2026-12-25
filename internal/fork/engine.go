@@ -3,11 +3,11 @@
 // Package fork copies a running compose environment's code, definition and
 // state into an isolated copy that can be used and then discarded.
 //
-// A fork is built in five steps that need no platform: capture every store
-// at one moment, prepare the capture once into sealed volumes, clone those
-// volumes per fork, run the copy on an internal network with its own
-// ingress, and discard it by label. Docker labels are the source of truth;
-// records under the state directory are an index.
+// A fork needs no platform. Bort builds the images of a repository's fork from
+// its own worktree, captures every store at one moment, prepares the capture
+// once into sealed volumes, clones those volumes per fork, runs the copy on an
+// internal network with its own ingress, and discards it. Docker labels and image names are the source of
+// truth; records under the state directory are an index.
 package fork
 
 import (
@@ -74,6 +74,7 @@ type Engine struct {
 	docker       docker
 	endpoint     string
 	id           string
+	platform     string
 	dir          string
 	liveLockPath string
 	progress     func(Event)
@@ -102,11 +103,11 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 		return nil, refuse("docker_endpoint", "%v", err)
 	}
 	runner := localDocker{dockerrun.Local{Path: path, Host: endpoint}}
-	out, err := runner.Output(ctx, "version", "--format", "{{.Server.Version}}")
+	out, err := runner.Output(ctx, "version", "--format", "{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}")
 	if err != nil {
 		return nil, refuse("docker_unavailable", "cannot reach Docker at %s: %v", endpoint, err)
 	}
-	version := strings.TrimSpace(string(out))
+	version, platform, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
 	major, _ := strconv.Atoi(strings.SplitN(version, ".", 2)[0])
 	if major < minDockerMajor && !opts.AllowHostReachable {
 		return nil, refuse("docker_too_old", "Docker %s cannot isolate a fork from host ports; fork commands need Docker %d or later (pass --allow-host-reachable to accept the risk)", version, minDockerMajor)
@@ -124,6 +125,7 @@ func Open(ctx context.Context, opts Options) (*Engine, error) {
 		return nil, err
 	}
 	engine := newEngine(runner, endpoint, id, stateDir)
+	engine.platform = platform
 	engine.liveLockPath = opts.LiveLockPath
 	engine.freezeHold, _ = time.ParseDuration(os.Getenv("BORT_TEST_FREEZE_HOLD"))
 	engine.watchdogArgs = func(recordPath string) (string, []string) {

@@ -64,8 +64,13 @@ func addWorktree(ctx context.Context, repo, path, name string) (string, error) {
 }
 
 // copyIgnored copies paths that git does not carry into the worktree, such
-// as .env files, and returns them relative to the repository.
+// as .env files, and returns them relative to the repository. A link to a file
+// becomes a copy of that file, in the worktree's version if git tracks it.
 func copyIgnored(ctx context.Context, repo, worktree string, paths []string) ([]string, error) {
+	tracked := func(rel string) bool {
+		out, _ := git(ctx, repo, "ls-files", "--", rel)
+		return out != ""
+	}
 	var copied []string
 	seen := map[string]bool{}
 	for _, path := range paths {
@@ -75,13 +80,24 @@ func copyIgnored(ctx context.Context, repo, worktree string, paths []string) ([]
 			continue
 		}
 		seen[rel] = true
-		if _, err := os.Lstat(path); err != nil {
+		info, err := os.Stat(path)
+		if err != nil || tracked(rel) {
 			continue
 		}
-		if tracked, _ := git(ctx, repo, "ls-files", "--", rel); tracked != "" {
+		dst := filepath.Join(worktree, rel)
+		if throughLink(worktree, dst) {
 			continue
 		}
-		if err := copyTree(path, filepath.Join(worktree, rel)); err != nil {
+		if target := realPath(path); target != path && info.Mode().IsRegular() {
+			path = target
+			if targetRel, _ := filepath.Rel(repo, target); isWithin(target, repo) && tracked(targetRel) {
+				own := filepath.Join(worktree, targetRel)
+				if _, err := os.Stat(own); err == nil {
+					path = own
+				}
+			}
+		}
+		if err := copyTree(path, dst); err != nil {
 			return copied, fmt.Errorf("copy %s into the worktree: %w", rel, err)
 		}
 		copied = append(copied, rel)
@@ -89,6 +105,20 @@ func copyIgnored(ctx context.Context, repo, worktree string, paths []string) ([]
 	return copied, nil
 }
 
+// throughLink reports whether a directory above path in the worktree is a
+// link. A commit can hold a link where the main checkout has a directory, and
+// a copy would then land in the user's own files.
+func throughLink(worktree, path string) bool {
+	for dir := filepath.Dir(path); isWithin(dir, worktree); dir = filepath.Dir(dir) {
+		if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// copyTree copies src over dst. It never writes through a link in dst, which
+// may lead to the user's own files, and a link in src replaces nothing.
 func copyTree(src, dst string) error {
 	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -96,10 +126,17 @@ func copyTree(src, dst string) error {
 		}
 		rel, _ := filepath.Rel(src, path)
 		target := filepath.Join(dst, rel)
+		existing, err := os.Lstat(target)
 		switch {
 		case info.IsDir():
+			if err == nil && !existing.IsDir() {
+				return filepath.SkipDir
+			}
 			return os.MkdirAll(target, info.Mode().Perm())
 		case info.Mode()&os.ModeSymlink != 0:
+			if err == nil {
+				return nil
+			}
 			link, err := os.Readlink(path)
 			if err != nil {
 				return err
@@ -114,6 +151,8 @@ func copyTree(src, dst string) error {
 				return err
 			}
 			defer in.Close()
+			// Paths can overlap, and a read-only copy cannot be rewritten.
+			_ = os.Remove(target)
 			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
 			if err != nil {
 				return err

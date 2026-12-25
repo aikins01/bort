@@ -27,9 +27,12 @@ type Scanner struct {
 	DokployInventory bool
 	// Host, when set, is the Docker endpoint fork commands resolved from the
 	// user's context. Empty keeps the strict local socket migration uses.
-	Host           string
-	runCommand     func(context.Context, ...string) ([]byte, error)
-	measureCommand func(context.Context, string) (int64, int64, error)
+	Host string
+	// SkipVolumeSizes leaves out volume sizes and file counts, which take a
+	// walk over every file.
+	SkipVolumeSizes bool
+	runCommand      func(context.Context, ...string) ([]byte, error)
+	measureCommand  func(context.Context, string) (int64, int64, error)
 }
 
 const dockerInspectChunkSize = 100
@@ -132,7 +135,7 @@ func (s *Scanner) Scan(ctx context.Context, opts source.ScanOptions) (manifest.M
 				volumes[i].UsedBy = append(volumes[i].UsedBy, appName)
 			}
 			sort.Strings(volumes[i].UsedBy)
-			if len(volumes[i].UsedBy) > 0 && volumes[i].Mountpoint != "" {
+			if !s.SkipVolumeSizes && len(volumes[i].UsedBy) > 0 && volumes[i].Mountpoint != "" {
 				if size, files, err := s.measureVolume(ctx, volumes[i].Mountpoint); err == nil {
 					volumes[i].SizeBytes = size
 					volumes[i].FileCount = files

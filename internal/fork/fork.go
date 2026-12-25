@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,7 +28,8 @@ const (
 	StateEmpty = "empty"
 )
 
-// ExitBusy is the exit code for capture_busy, EX_TEMPFAIL from sysexits.
+// ExitBusy is the exit code for capture_busy and fork_busy, EX_TEMPFAIL from
+// sysexits.
 const ExitBusy = 75
 
 // ForkOptions are the inputs of `bort fork`.
@@ -44,6 +47,8 @@ type ForkOptions struct {
 	MaxFreeze             time.Duration
 	WaitTimeout           time.Duration
 	AcceptExternalWriters bool
+	// NoBuild runs the source's images instead of building the fork's code.
+	NoBuild bool
 }
 
 // View is what `bort fork` and `bort forks --json` report about one fork.
@@ -101,6 +106,13 @@ func (e *Engine) Fork(ctx context.Context, opts ForkOptions) (View, error) {
 	if !pinnedCapture && opts.State != StateAuto && opts.State != StateLive && opts.State != StateEmpty {
 		return View{}, refuse("invalid_state", "--state must be auto, live, empty or capture:<id>, not %q", opts.State)
 	}
+	// Held until the fork runs or is rolled back. A build can take minutes, and
+	// a discard in that time would remove files this command still uses.
+	lock, err := e.lockFork(opts.Name)
+	if err != nil {
+		return View{}, err
+	}
+	defer lock.Release()
 	if err := e.reserve(ctx, opts.Name); err != nil {
 		return View{}, err
 	}
@@ -111,6 +123,14 @@ func (e *Engine) Fork(ctx context.Context, opts ForkOptions) (View, error) {
 		return View{}, err
 	}
 	return view, nil
+}
+
+func (e *Engine) lockFork(name string) (*fileLock, error) {
+	lock, err := tryLock(e.lockPath("fork-"+name), true)
+	if errors.Is(err, errLockBusy) {
+		return nil, &Error{Code: "fork_busy", Message: fmt.Sprintf("another command is creating or discarding fork %s; stop it or wait for it", name), RetryAfterSeconds: 30, ExitCode: ExitBusy}
+	}
+	return lock, err
 }
 
 // reserve claims the fork name under the engine lock, so two concurrent
@@ -132,6 +152,11 @@ func (e *Engine) reserve(ctx context.Context, name string) error {
 				return refuse("fork_exists", "Docker still has %ss labelled %s=%s; run `bort discard %s` first", kind, labelFork, name, name)
 			}
 		}
+		if images, err := e.forkImages(ctx, name); err != nil {
+			return err
+		} else if len(images) > 0 {
+			return refuse("fork_exists", "Docker still has images named %s; run `bort discard %s` first", forkProject(name), name)
+		}
 		if _, err := os.Stat(e.forkDir(name)); err == nil {
 			var reserved struct{ PID int }
 			if readJSON(filepath.Join(e.forkDir(name), "reserved"), &reserved) == nil && processAlive(reserved.PID) {
@@ -150,9 +175,11 @@ func (e *Engine) reserve(ctx context.Context, name string) error {
 }
 
 type forkBuild struct {
-	e        *Engine
-	opts     ForkOptions
-	path     string
+	e    *Engine
+	opts ForkOptions
+	path string
+	// started is when the source was first scanned.
+	started  time.Time
 	record   ForkRecord
 	capture  *CaptureRecord
 	captured bool
@@ -173,6 +200,7 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 	b.record = ForkRecord{APIVersion: forkAPIVersion, Name: name, Kind: kind, Project: forkProject(name), CreatedAt: e.now().UTC(), Endpoint: e.endpoint, EngineID: e.id}
 
 	e.phase("discover", "looking for the running compose project")
+	b.started = e.now()
 	m, err := e.scan(ctx)
 	if err != nil {
 		return View{}, err
@@ -227,6 +255,15 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 	if src != nil {
 		workingDir, configFiles, envFiles, sourceName = src.WorkingDir, src.ConfigFiles, src.EnvFiles, src.Name
 	}
+	if len(envFiles) == 0 {
+		// Compose's own default, made absolute because the build runs in
+		// another directory.
+		for _, file := range splitList(os.Getenv("COMPOSE_ENV_FILES")) {
+			if path, err := filepath.Abs(file); err == nil {
+				envFiles = append(envFiles, path)
+			}
+		}
+	}
 	workspaceRoot := ""
 	if kind == KindWorkspace {
 		wt := filepath.Join(e.forkDir(name), "worktree")
@@ -248,7 +285,17 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 			}
 			return path
 		}
-		copyCandidates := append([]string{filepath.Join(workingDir, ".env")}, envFiles...)
+		var copyCandidates []string
+		for _, file := range append([]string{filepath.Join(workingDir, ".env")}, envFiles...) {
+			// Compose skips a .env that is a directory, such as a Python
+			// environment.
+			if info, err := os.Stat(file); err != nil || info.IsDir() {
+				continue
+			}
+			// Compose is given what a link leads to, and git may carry the
+			// link without its target.
+			copyCandidates = append(copyCandidates, file, realPath(file))
+		}
 		if src != nil {
 			for _, service := range src.Services {
 				for _, mount := range service.Mounts {
@@ -278,7 +325,25 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 			b.record.Warnings = append(b.record.Warnings, "uncommitted changes in the main checkout are not carried into the worktree")
 		}
 	}
-	rendered, err := e.renderCompose(ctx, sourceName, workingDir, configFiles, envFiles)
+	if sourceName == "" && b.capture != nil {
+		// The capture's volumes are matched by the names of its project.
+		sourceName = b.capture.SourceProject
+	}
+	if sourceName == "" {
+		// Compose names a project after its directory unless told otherwise,
+		// and the worktree's directory has another name.
+		if original, err := e.renderCompose(ctx, "", b.path, nil, nil, false); err == nil {
+			sourceName, _ = original["name"].(string)
+		}
+	}
+	// A build can start from the image of a service behind a profile.
+	rendered, err := e.renderCompose(ctx, sourceName, workingDir, configFiles, envFiles, kind == KindWorkspace)
+	if err != nil && kind == KindWorkspace {
+		problem := err
+		if rendered, err = e.renderCompose(ctx, sourceName, workingDir, configFiles, envFiles, false); err == nil {
+			b.record.Warnings = append(b.record.Warnings, fmt.Sprintf("services behind inactive profiles were ignored, so an image built from one may be older than the code: %v", problem))
+		}
+	}
 	if err != nil {
 		return View{}, err
 	}
@@ -348,6 +413,12 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 			}
 		}
 	}
+	// A stack fork copies what runs and has no code of its own to build.
+	builds, err := planBuilds(rendered, name, services, storeMounts, images, b.opts.NoBuild || kind == KindStack)
+	if err != nil {
+		return View{}, err
+	}
+	b.record.Warnings = append(b.record.Warnings, builds.warnings()...)
 	volumes := map[string]string{}
 	for _, svc := range services {
 		for key, target := range serviceVolumeKeys(rendered, svc) {
@@ -368,10 +439,34 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		creds := renderedPgCreds(rendered, routes[i].Name)
 		routes[i].User, routes[i].Database = creds.User, creds.Database
 	}
-	plan := rewritePlan{Fork: name, SourceProject: sourceName, Services: services, Images: images, Volumes: volumes, StoreMounts: storeMounts, WorkspaceRoot: workspaceRoot, Routes: routes, DockerSockets: e.dockerSockets()}
+	plan := rewritePlan{Fork: name, SourceProject: sourceName, Services: services, Images: images, Volumes: volumes, StoreMounts: storeMounts, WorkspaceRoot: workspaceRoot, Routes: routes, DockerSockets: e.dockerSockets(), Platform: e.platform}
 	compose, err := rewriteCompose(rendered, plan)
 	if err != nil {
 		return View{}, err
+	}
+
+	// Build before the capture, so a broken build never pauses the source.
+	if ws := b.record.Workspace; ws != nil && len(builds.Build) > 0 {
+		build, warnings, err := buildFile(rendered, name, builds.Build, forkPaths(ws.Repo, ws.Path, e.dir))
+		if err != nil {
+			return View{}, err
+		}
+		b.record.Warnings = append(b.record.Warnings, append(warnings, sharedContexts(build, ws.Repo)...)...)
+		if err := copyBuildSecrets(ctx, ws, build); err != nil {
+			return View{}, err
+		}
+		// If this command is killed during the build, discard must know
+		// which files in the worktree are copies.
+		if err := writeJSONAtomic(e.forkRecordPath(name), b.record); err != nil {
+			return View{}, err
+		}
+		buildPath := filepath.Join(e.forkDir(name), "build.json")
+		if err := writeJSONAtomic(buildPath, build); err != nil {
+			return View{}, err
+		}
+		if err := e.buildImages(ctx, name, buildPath, workingDir, envFiles, sortedKeys(build["services"].(map[string]any)), src != nil); err != nil {
+			return View{}, err
+		}
 	}
 
 	// State: capture or join, then clone under the capture's shared lock.
@@ -390,8 +485,12 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 	b.record.Services = routes
 	composePath := filepath.Join(e.forkDir(name), "compose.json")
 	b.record.ComposeFile = composePath
-	if err := e.cloneVolumes(ctx, name, rendered, volumes, storeMounts, b.capture); err != nil {
+	empty, err := e.cloneVolumes(ctx, name, rendered, volumes, storeMounts, b.capture)
+	if err != nil {
 		return View{}, err
+	}
+	if len(empty) > 0 {
+		b.record.Warnings = append(b.record.Warnings, fmt.Sprintf("capture %s has no data for %s, which started empty; a service may have been stopped when it was taken", b.capture.ID, strings.Join(empty, ", ")))
 	}
 	b.captureLock.Release()
 	if err := writeJSONAtomic(composePath, compose); err != nil {
@@ -402,7 +501,19 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 	}
 	_ = os.Remove(filepath.Join(e.forkDir(name), "reserved"))
 	e.phase("start", "starting "+forkProject(name))
-	if err := e.docker.Run(ctx, nil, nil, "compose", "-p", forkProject(name), "-f", composePath, "up", "-d"); err != nil {
+	// Compose leaves the value of a secret read from the environment out of
+	// what it renders, so it needs the env files again. It must not get the
+	// project directory: a fork run from the worktree would then take this
+	// fork for its source.
+	if disabled, _ := strconv.ParseBool(os.Getenv("COMPOSE_DISABLE_ENV_FILE")); len(envFiles) == 0 && !disabled {
+		path := filepath.Join(workingDir, ".env")
+		// Compose skips a default .env that is a directory, such as a Python
+		// environment, but refuses one it is given.
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			envFiles = []string{path}
+		}
+	}
+	if err := e.docker.Run(ctx, nil, nil, append(composeArgs(forkProject(name), "", []string{composePath}, envFiles), "up", "-d")...); err != nil {
 		return View{}, fmt.Errorf("start the fork: %w", err)
 	}
 	return e.view(ctx, b.record), nil
@@ -451,14 +562,13 @@ func (b *forkBuild) findSource(m manifest.Manifest, repo string) (manifest.App, 
 	return manifest.App{}, false, refuse("ambiguous_project", "several compose projects run from %s (%s); pick one with --project", b.path, strings.Join(names, ", "))
 }
 
-// captureOrJoin waits for the source lock, then reuses a capture that froze
-// after this request began (it is at least as fresh as a new one) or one
-// within maxAge; otherwise it takes its own. It returns the capture's shared
-// lock, taken before the source lock is released so garbage collection
-// cannot remove the capture before the clone.
+// captureOrJoin waits for the source lock, then reuses a capture that covers
+// src and froze after this command first scanned the source or within maxAge;
+// otherwise it takes its own. It returns the capture's shared lock, taken
+// before the source lock is released so garbage collection cannot remove the
+// capture before the clone.
 func (b *forkBuild) captureOrJoin(ctx context.Context, src *sourceProject, maxAge time.Duration) (*CaptureRecord, *fileLock, bool, error) {
 	e := b.e
-	started := e.now()
 	waitCtx, cancel := context.WithTimeout(ctx, b.opts.WaitTimeout)
 	defer cancel()
 	sourceLock, err := waitLock(waitCtx, e.lockPath("source-"+src.Name), true, func() {
@@ -471,7 +581,10 @@ func (b *forkBuild) captureOrJoin(ctx context.Context, src *sourceProject, maxAg
 		return nil, nil, false, err
 	}
 	defer sourceLock.Release()
-	if capture := e.youngestCapture(src.Name, maxAge, started); capture != nil {
+	if src, err = e.rescan(ctx, src); err != nil {
+		return nil, nil, false, err
+	}
+	if capture := e.youngestCapture(src.Name, maxAge, b.started); capture != nil && capture.covers(src) {
 		if capture, lock, err := e.lockReadyCapture(capture.ID); err == nil {
 			e.emit(Event{Event: "joined", Capture: capture.ID, Message: "using capture " + capture.ID})
 			return capture, lock, true, nil
@@ -482,6 +595,67 @@ func (b *forkBuild) captureOrJoin(ctx context.Context, src *sourceProject, maxAg
 		return nil, nil, false, err
 	}
 	return &capture, lock, false, nil
+}
+
+// covers reports whether the capture holds the data of every service of src.
+// One taken while a service was stopped does not, and a fork that joined it
+// would start that service empty. A store's data also needs the image that
+// prepared it: a newer Postgres does not start on an older one's files.
+func (c *CaptureRecord) covers(src *sourceProject) bool {
+	for name, service := range src.Services {
+		if service.Kind != kindWriter && !slices.ContainsFunc(c.Stores, func(store CaptureStore) bool {
+			return store.Service == name && store.ImageID == service.ImageID && store.Target == service.DataTarget
+		}) {
+			return false
+		}
+	}
+	for _, volume := range captureVolumes(src, src.anonymous, "") {
+		if !slices.ContainsFunc(c.Volumes, func(captured CaptureVolume) bool { return captured.Source == volume.Source }) {
+			return false
+		}
+	}
+	return true
+}
+
+// rescan reads the source again just before it is captured or a capture of it
+// is joined. The build and the wait for the source lock can take minutes. A
+// writer that started since the first scan would not be paused, and another
+// fork may have captured containers that replaced the ones scanned.
+func (e *Engine) rescan(ctx context.Context, src *sourceProject) (*sourceProject, error) {
+	m, err := e.scan(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := &sourceProject{}
+	if app, ok := findProjectByName(m, src.Name); ok {
+		if now, err = classify(m, app); err != nil {
+			return nil, err
+		}
+	}
+	if changed := changedServices(src, now); len(changed) > 0 {
+		return nil, refuse("source_changed", "%s in %s started, stopped or was replaced while the fork was being prepared; fork again", strings.Join(changed, ", "), src.Name)
+	}
+	for name, service := range now.Services {
+		service.DataTarget = src.Services[name].DataTarget
+	}
+	return now, nil
+}
+
+// changedServices names the services that do not run in the same container in
+// both scans.
+func changedServices(before, after *sourceProject) []string {
+	changed := map[string]bool{}
+	for name, service := range before.Services {
+		if now := after.Services[name]; now == nil || now.ContainerID != service.ContainerID {
+			changed[name] = true
+		}
+	}
+	for name := range after.Services {
+		if before.Services[name] == nil {
+			changed[name] = true
+		}
+	}
+	return sortedKeys(changed)
 }
 
 // lockReadyCapture takes a capture's shared lock and then confirms, under
@@ -531,8 +705,9 @@ func (e *Engine) youngestCapture(project string, maxAge time.Duration, since tim
 
 // cloneVolumes creates each fork volume and fills it from the capture: a
 // store's prepared volume, or the captured copy of the source volume with
-// the same Docker name. Release 1 makes full copies.
-func (e *Engine) cloneVolumes(ctx context.Context, name string, rendered renderedCompose, volumes map[string]string, stores map[string]storeMount, capture *CaptureRecord) error {
+// the same Docker name. It returns the stores and compose volumes the capture
+// lacks. Release 1 makes full copies.
+func (e *Engine) cloneVolumes(ctx context.Context, name string, rendered renderedCompose, volumes map[string]string, stores map[string]storeMount, capture *CaptureRecord) (empty []string, err error) {
 	sources := map[string]string{}
 	if capture != nil {
 		byName := map[string]string{}
@@ -561,15 +736,17 @@ func (e *Engine) cloneVolumes(ctx context.Context, name string, rendered rendere
 			labels[labelForkCapture] = capture.ID
 		}
 		if err := e.createVolume(ctx, volumes[key], labels); err != nil {
-			return err
+			return nil, err
 		}
 		if from := sources[key]; from != "" {
 			if err := e.copyVolume(ctx, from, volumes[key], map[string]string{labelFork: name}); err != nil {
-				return fmt.Errorf("clone %s: %w", key, err)
+				return nil, fmt.Errorf("clone %s: %w", key, err)
 			}
+		} else if capture != nil {
+			empty = append(empty, strings.TrimPrefix(key, "bort-store-"))
 		}
 	}
-	return nil
+	return empty, nil
 }
 
 // rollback removes what a failed fork created. The worktree goes only if it
@@ -605,6 +782,9 @@ func (e *Engine) removeStack(ctx context.Context, name, composePath string) {
 	if ids, _ := e.labelled(ctx, "network", label); len(ids) > 0 {
 		_, _ = e.docker.Output(ctx, append([]string{"network", "rm"}, ids...)...)
 	}
+	if images, _ := e.forkImages(ctx, name); len(images) > 0 {
+		_, _ = e.docker.Output(ctx, append([]string{"image", "rm", "-f"}, images...)...)
+	}
 }
 
 // DiscardResult reports what discard removed and what it kept.
@@ -621,11 +801,20 @@ type DiscardResult struct {
 	CaptureError string `json:"captureError,omitempty"`
 }
 
-// Discard removes a fork's stack by label. It deletes the worktree only
-// when it holds nothing that exists nowhere else, unless forceWorktree.
-// Capture volumes are never touched here, except by garbage collection of
-// an implicit capture no fork uses any more.
+// Discard removes a fork's stack by label and its images by name. It deletes
+// the worktree only when it holds nothing that exists nowhere else, unless
+// forceWorktree. Capture volumes are never touched here, except by garbage
+// collection of an implicit capture no fork uses any more.
 func (e *Engine) Discard(ctx context.Context, name string, forceWorktree bool) (DiscardResult, error) {
+	// Docker would read a wildcard in the name as other forks' images.
+	if err := ValidateName(name); err != nil {
+		return DiscardResult{}, err
+	}
+	lock, err := e.lockFork(name)
+	if err != nil {
+		return DiscardResult{}, err
+	}
+	defer lock.Release()
 	record, ok, err := e.readFork(name)
 	if err != nil {
 		return DiscardResult{}, err
@@ -639,6 +828,9 @@ func (e *Engine) Discard(ctx context.Context, name string, forceWorktree bool) (
 			if ids, _ := e.labelled(ctx, kind, labelFork+"="+name); len(ids) > 0 {
 				found = true
 			}
+		}
+		if images, _ := e.forkImages(ctx, name); len(images) > 0 {
+			found = true
 		}
 		if !found {
 			if _, err := os.Stat(e.forkDir(name)); err != nil {
@@ -733,7 +925,7 @@ func (e *Engine) captureRefs(ctx context.Context, id string) (map[string]bool, e
 }
 
 // List reports every fork on this engine: recorded ones, and unrecorded
-// ones found by label.
+// ones found by label or image name.
 func (e *Engine) List(ctx context.Context) ([]View, error) {
 	records, err := e.listForkRecords()
 	if err != nil {
@@ -745,6 +937,7 @@ func (e *Engine) List(ctx context.Context) ([]View, error) {
 		seen[record.Name] = true
 		views = append(views, e.view(ctx, record))
 	}
+	var found []string
 	for _, kind := range []string{"ps", "volume"} {
 		args := []string{"ps", "-a", "--filter", "label=" + labelFork, "--format", `{{.Label "bort.fork"}}`}
 		if kind == "volume" {
@@ -754,11 +947,20 @@ func (e *Engine) List(ctx context.Context) ([]View, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, name := range trimLines(out) {
-			if !seen[name] {
-				seen[name] = true
-				views = append(views, View{Name: name, Kind: "unknown", Project: forkProject(name), Status: e.status(ctx, name), Services: []ServiceView{}})
-			}
+		found = append(found, trimLines(out)...)
+	}
+	images, err := e.forkImages(ctx, "*")
+	if err != nil {
+		return nil, err
+	}
+	for _, image := range images {
+		name, _, _ := strings.Cut(strings.TrimPrefix(image, forkProject("")), ":")
+		found = append(found, name)
+	}
+	for _, name := range found {
+		if !seen[name] {
+			seen[name] = true
+			views = append(views, View{Name: name, Kind: "unknown", Project: forkProject(name), Status: e.status(ctx, name), Services: []ServiceView{}})
 		}
 	}
 	sort.Slice(views, func(i, j int) bool { return views[i].Name < views[j].Name })

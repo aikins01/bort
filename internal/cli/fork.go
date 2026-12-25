@@ -135,6 +135,7 @@ func runFork(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	fs.DurationVar(&opts.MaxFreeze, "max-freeze", 10*time.Second, "longest time writers may stay paused")
 	fs.DurationVar(&opts.WaitTimeout, "wait-timeout", 15*time.Minute, "how long to wait for another capture of the same project")
 	fs.BoolVar(&opts.AcceptExternalWriters, "accept-external-writers", false, "copy volumes that containers outside the project also mount")
+	fs.BoolVar(&opts.NoBuild, "no-build", false, "run the source's images instead of building services from the fork's code")
 	positional, err := parseInterleaved(fs, args)
 	if err != nil {
 		return err

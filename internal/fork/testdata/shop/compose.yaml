@@ -23,7 +23,7 @@ services:
     volumes:
       - redisdata:/data
   writer:
-    # Built locally, so it has no repo digest and forks pin it by image ID.
+    # Built locally, so forks build it from their own worktree.
     build:
       context: .
       dockerfile_inline: |

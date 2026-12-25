@@ -365,6 +365,120 @@ ALTER DATABASE "odd = name" SET timezone = 'Africa/Accra';`)
 	}
 }
 
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(data []byte) (int, error) { return f(data) }
+
+// listUploads does not fail, as ls does, when the writer renames a file.
+const listUploads = `cd /uploads && printf '%s\n' *`
+
+func TestIntegrationForkRunsItsOwnCode(t *testing.T) {
+	s := newStack(t)
+	replace := func(from, to string) {
+		t.Helper()
+		path := filepath.Join(s.repo, "compose.yaml")
+		data, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(data), from) {
+			t.Fatalf("no %q in compose.yaml: %v", from, err)
+		}
+		if err := os.WriteFile(path, []byte(strings.Replace(string(data), from, to, 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, s.repo, "commit", "-qam", to)
+	}
+	sourceImage := dockerOut(t, "image", "inspect", "-f", "{{.Id}}", s.project+"-writer")
+
+	// The writer now starts from the image of a service that does not run,
+	// which reads a secret defined only in the untracked .env file.
+	if err := os.WriteFile(filepath.Join(s.repo, ".env"), []byte("TOKEN=hush-"+s.project+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	replace("        FROM alpine:3\n", "        FROM "+s.project+"/base\n")
+	replace("  web:\n", `  Base:
+    image: `+s.project+`/base
+    profiles: [build]
+    build:
+      context: .
+      secrets: [token]
+      dockerfile_inline: |
+        FROM alpine:3
+        RUN --mount=type=secret,id=token cp /run/secrets/token /version # `+s.project+`
+  web:
+`)
+	replace("volumes:\n  pgdata:", "secrets:\n  token:\n    environment: TOKEN\nvolumes:\n  pgdata:")
+	// It also reads the secret while it runs.
+	replace("      - uploads:/uploads\n", "      - uploads:/uploads\n    secrets: [token]\n")
+	captured := lines(dockerOut(t, "exec", container(t, s.project, "writer"), "sh", "-c", listUploads))
+	view := s.fork("it-code")
+	project := forkProject("it-code")
+	if got := dockerOut(t, "exec", container(t, project, "writer"), "cat", "/version"); got != "hush-"+s.project {
+		t.Fatalf("the fork's writer has /version %q, want the secret its base was built with", got)
+	}
+	if got := dockerOut(t, "exec", container(t, project, "writer"), "cat", "/run/secrets/token"); got != "hush-"+s.project {
+		t.Fatalf("the fork's writer reads the secret %q", got)
+	}
+	if lost := missing(captured, lines(dockerOut(t, "exec", container(t, project, "writer"), "sh", "-c", listUploads))); len(lost) > 0 {
+		t.Fatalf("the new code does not see %d captured files", len(lost))
+	}
+	if len(view.Warnings) != 0 {
+		t.Errorf("warnings = %v", view.Warnings)
+	}
+	if now := dockerOut(t, "image", "inspect", "-f", "{{.Id}}", s.project+"-writer"); now != sourceImage {
+		t.Error("the fork's build moved the source's image tag")
+	}
+	if _, err := s.run(nil, "discard", "it-code"); err != nil {
+		t.Fatal(err)
+	}
+	if left := dockerOut(t, "image", "ls", "-q", "--filter", "reference=bort-fork-it-code"); left != "" {
+		t.Errorf("discard left the fork's image %s", left)
+	}
+
+	replace("cp /run/secrets/token /version", "echo compiler-said-no && false")
+	var progress strings.Builder
+	out, _ := s.run(&progress, "fork", ".", "--name", "it-broken", "--json")
+	var failure struct{ Error Error }
+	if err := json.Unmarshal(out, &failure); err != nil {
+		t.Fatalf("parse %s: %v", out, err)
+	}
+	refusal := failure.Error
+	if refusal.Code != "build_failed" || !strings.Contains(refusal.Message, " compiler-said-no\n") {
+		t.Fatalf("broken build = %+v, want build_failed with the build's output", refusal)
+	}
+	if strings.Contains(progress.String(), `"captureId"`) {
+		t.Errorf("a broken build still captured the source:\n%s", progress.String())
+	}
+	// Hold the source lock, so the fork waits after its build until a service
+	// has stopped.
+	replace("echo compiler-said-no && false", "true")
+	locks, _ := filepath.Glob(filepath.Join(s.state, "*", "locks", "source-"+s.project+".lock"))
+	if len(locks) != 1 {
+		t.Fatalf("source locks = %v", locks)
+	}
+	lock, err := tryLock(locks[0], true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := container(t, s.project, "web")
+	stopWeb := writerFunc(func(line []byte) (int, error) {
+		if strings.Contains(string(line), `"event":"waiting"`) {
+			defer lock.Release()
+			// Fatalf must not be called here, outside the test's goroutine.
+			if out, err := exec.Command("docker", "stop", "-t", "1", web).CombinedOutput(); err != nil {
+				t.Errorf("stop web: %v\n%s", err, out)
+			}
+		}
+		return len(line), nil
+	})
+	out, _ = s.run(stopWeb, "fork", ".", "--name", "it-changed", "--json")
+	if !strings.Contains(string(out), `"source_changed"`) || !strings.Contains(string(out), "web in "+s.project) {
+		t.Fatalf("a service stopped during the build = %s, want source_changed naming it", out)
+	}
+
+	if view := s.fork("it-old", "--no-build"); len(view.Warnings) != 1 || !strings.Contains(view.Warnings[0], "writer") {
+		t.Errorf("warnings with --no-build = %v, want one naming the writer", view.Warnings)
+	}
+}
+
 func TestIntegrationSecondPassCatchesSameSecondChange(t *testing.T) {
 	if os.Getenv("BORT_DOCKER_TESTS") != "1" {
 		t.Skip("set BORT_DOCKER_TESTS=1 to run fork tests against real Docker")

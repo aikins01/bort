@@ -40,7 +40,7 @@ func workspacePlan(rendered renderedCompose) rewritePlan {
 		Fork:          "try-checkout",
 		SourceProject: "bortshop",
 		Services:      services,
-		Images:        map[string]string{"db": "sha256:pg", "cache": "sha256:redis", "web": "sha256:web"},
+		Images:        map[string]string{"db": "sha256:pg", "cache": "sha256:redis", "web": "sha256:web", "writer": "bort-fork-try-checkout:writer"},
 		Volumes: map[string]string{
 			"uploads":          "bort-fork-try-checkout-uploads",
 			"bort-store-db":    "bort-fork-try-checkout-store-db",
@@ -52,6 +52,7 @@ func workspacePlan(rendered renderedCompose) rewritePlan {
 		},
 		WorkspaceRoot: "/work/tree",
 		Routes:        routes,
+		Platform:      "linux/amd64",
 	}
 }
 
@@ -140,8 +141,8 @@ func TestRewriteComposeIsolationProperties(t *testing.T) {
 		t.Fatalf("depends_on = %v", deps)
 	}
 	writer := services["writer"].(map[string]any)
-	if writer["image"] != "bort-fork-try-checkout-writer" || writer["build"] == nil {
-		t.Fatalf("an unpinned built service must build under its own tag: %v", writer)
+	if writer["image"] != "bort-fork-try-checkout:writer" || writer["pull_policy"] != "never" || writer["build"] != nil {
+		t.Fatalf("a built service must run the fork's image and never build or pull: %v", writer)
 	}
 	db := services["db"].(map[string]any)
 	mounts := db["volumes"].([]any)
