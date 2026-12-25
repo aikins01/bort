@@ -48,7 +48,7 @@ func (e *Engine) prepare(ctx context.Context, src *sourceProject, record *Captur
 // cleanly. Forks then start without crash recovery, and without init scripts,
 // because the data directory is not empty.
 func (e *Engine) preparePostgres(ctx context.Context, captureID string, service *sourceService, store CaptureStore, inventory pgInventory) error {
-	labels := map[string]string{labelCapture: captureID}
+	labels := e.captureLabels(captureID)
 	if err := e.createVolume(ctx, store.Capture, labels); err != nil {
 		return err
 	}
@@ -129,7 +129,7 @@ func (e *Engine) writePostgresEnv(captureID string, service *sourceService) (str
 // production uses AOF, Redis writes its own AOF base before shutting down,
 // so the fork starts with the configuration the source runs.
 func (e *Engine) prepareRedis(ctx context.Context, captureID string, service *sourceService, store CaptureStore, rc *redisCapture) error {
-	labels := map[string]string{labelCapture: captureID}
+	labels := e.captureLabels(captureID)
 	if err := e.createVolume(ctx, store.Capture, labels); err != nil {
 		return err
 	}

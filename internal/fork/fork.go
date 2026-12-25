@@ -585,7 +585,9 @@ func (b *forkBuild) rollback(ctx context.Context) {
 	b.captureLock.Release()
 	_ = os.RemoveAll(e.forkDir(b.opts.Name))
 	if b.capture != nil && b.captured {
-		e.gcCapture(ctx, b.capture.ID)
+		if _, err := e.gcCapture(ctx, b.capture.ID); err != nil {
+			e.phase("rollback", err.Error())
+		}
 	}
 }
 
@@ -614,6 +616,9 @@ type DiscardResult struct {
 	Branch         string `json:"branch,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 	CaptureRemoved string `json:"captureRemoved,omitempty"`
+	// CaptureError says why Bort could not check or remove the fork's
+	// capture, which another fork may still use.
+	CaptureError string `json:"captureError,omitempty"`
 }
 
 // Discard removes a fork's stack by label. It deletes the worktree only
@@ -668,8 +673,14 @@ func (e *Engine) Discard(ctx context.Context, name string, forceWorktree bool) (
 			return result, err
 		}
 	}
-	if captureID != "" && e.gcCapture(ctx, captureID) {
-		result.CaptureRemoved = captureID
+	if captureID != "" {
+		removed, err := e.gcCapture(ctx, captureID)
+		if removed {
+			result.CaptureRemoved = captureID
+		}
+		if err != nil {
+			result.CaptureError = err.Error()
+		}
 	}
 	return result, nil
 }
@@ -677,9 +688,8 @@ func (e *Engine) Discard(ctx context.Context, name string, forceWorktree bool) (
 // gcCapture removes an implicit capture once no fork record and no fork
 // volume refers to it, and an exclusive lock proves no clone is running.
 // Reference counts are derived, never stored.
-func (e *Engine) gcCapture(ctx context.Context, id string) bool {
-	removed := false
-	_ = e.withEngineLock(ctx, func() error {
+func (e *Engine) gcCapture(ctx context.Context, id string) (removed bool, err error) {
+	err = e.withEngineLock(ctx, func() error {
 		capture, ok, err := e.readCapture(id)
 		if err != nil || !ok || !capture.Implicit {
 			return err
@@ -692,13 +702,11 @@ func (e *Engine) gcCapture(ctx context.Context, id string) bool {
 			return nil
 		}
 		defer lock.Release()
-		e.removeCaptureResources(ctx, id)
-		_ = os.RemoveAll(e.captureDir(id))
-		_ = os.Remove(e.lockPath("capture-" + id))
-		removed = true
-		return nil
+		err = e.deleteCapture(ctx, capture)
+		removed = err == nil
+		return err
 	})
-	return removed
+	return removed, err
 }
 
 // captureRefs returns the forks that use a capture, from fork records and

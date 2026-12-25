@@ -112,7 +112,7 @@ func writePrimaryHelp(w io.Writer, st *styler) {
 		{verb: "bort fork [path] --name <name>", desc: "fork a running compose project into an isolated copy"},
 		{verb: "bort forks", desc: "list forks with their URLs and connection details"},
 		{verb: "bort discard <name>", desc: "remove a fork, keeping unpushed work"},
-		{verb: "bort captures [prune]", desc: "list captures, or remove the ones no fork uses"},
+		{verb: "bort captures [prune [--orphans]]", desc: "list captures, or remove recorded ones no fork uses; --orphans lists unrecorded ones"},
 	})
 	writeHelpSection(w, st, "Other:", []helpLine{
 		{verb: "bort help --advanced", desc: "show setup, automation, and artifact commands"},

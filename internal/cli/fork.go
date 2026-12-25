@@ -3,11 +3,13 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -69,19 +71,29 @@ func defaultForkLiveLockPath() string {
 	return path
 }
 
+// partialResult is a result that still holds after a failure, such as the
+// captures a prune removed before one could not be.
+type partialResult map[string]any
+
 // finishFork writes the final document. With --json, a failure is also a
 // JSON document on stdout, and the error returned carries only the exit
 // code.
 func finishFork(stdout io.Writer, flags forkFlags, result any, err error, text func(io.Writer)) error {
 	if err != nil {
+		partial, _ := result.(partialResult)
 		if !flags.jsonOutput() {
+			if partial != nil {
+				text(stdout)
+			}
 			return withForkExitCode(err, err)
 		}
 		var forkErr *fork.Error
 		if !errors.As(err, &forkErr) {
 			forkErr = &fork.Error{Code: "error", Message: err.Error()}
 		}
-		data, _ := fork.Marshal(map[string]any{"error": forkErr})
+		doc := map[string]any{"error": forkErr}
+		maps.Copy(doc, partial)
+		data, _ := fork.Marshal(doc)
 		fmt.Fprintln(stdout, string(data))
 		return withForkExitCode(silentError{err}, err)
 	}
@@ -246,6 +258,9 @@ func runDiscard(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		if result.CaptureRemoved != "" {
 			fmt.Fprintf(w, "  removed capture %s, which no fork uses any more\n", result.CaptureRemoved)
 		}
+		if result.CaptureError != "" {
+			fmt.Fprintf(w, "  %s its capture was not removed: %s\n", st.glyph("!", sevWarn), result.CaptureError)
+		}
 	})
 }
 
@@ -254,6 +269,7 @@ func runCaptures(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	fs.SetOutput(stderr)
 	var flags forkFlags
 	flags.register(fs)
+	orphans := fs.Bool("orphans", false, "with prune, list captures that no state directory Bort can check records, or remove the ones named")
 	positional, err := parseInterleaved(fs, args)
 	if err != nil {
 		return err
@@ -261,20 +277,42 @@ func runCaptures(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if err := checkOutputFormat("captures", flags.format); err != nil {
 		return err
 	}
-	prune := len(positional) == 1 && positional[0] == "prune"
-	if len(positional) > 1 || len(positional) == 1 && !prune {
-		return errors.New("usage: bort captures [prune] [--json]")
+	prune := len(positional) > 0 && positional[0] == "prune"
+	if len(positional) > 0 && !prune || len(positional) > 1 && !*orphans || *orphans && !prune {
+		return errors.New("usage: bort captures [prune [--orphans [<id>...]]] [--json]")
 	}
 	engine, err := openForkEngine(ctx, flags, stderr)
 	if err != nil {
 		return finishFork(stdout, flags, nil, err, nil)
 	}
+	if *orphans && len(positional) == 1 {
+		found, err := engine.Orphans(ctx)
+		return finishFork(stdout, flags, map[string]any{"orphans": found}, err, func(w io.Writer) {
+			if len(found) == 0 {
+				fmt.Fprintln(w, "no orphaned captures")
+				return
+			}
+			tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "ID\tMADE BY\tKEPT BECAUSE")
+			for _, orphan := range found {
+				fmt.Fprintf(tw, "%s\t%s\t%s\n", orphan.ID, cmp.Or(orphan.Owner, "unknown"), cmp.Or(orphan.Blocked, "-"))
+			}
+			tw.Flush()
+			fmt.Fprintln(w, "Nothing was removed. A state directory that moved, is not mounted or is in another container may still use these.")
+			fmt.Fprintln(w, "To remove the ones you know are unused: bort captures prune --orphans <id>...")
+		})
+	}
 	if prune {
-		removed, err := engine.Prune(ctx)
+		var removed []string
+		if *orphans {
+			removed, err = engine.PruneOrphans(ctx, positional[1:])
+		} else {
+			removed, err = engine.Prune(ctx)
+		}
 		if removed == nil {
 			removed = []string{}
 		}
-		return finishFork(stdout, flags, map[string]any{"removed": removed}, err, func(w io.Writer) {
+		return finishFork(stdout, flags, partialResult{"removed": removed}, err, func(w io.Writer) {
 			fmt.Fprintf(w, "removed %d capture(s) no fork uses\n", len(removed))
 		})
 	}

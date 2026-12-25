@@ -143,7 +143,8 @@ func (e *Engine) captureLocked(ctx context.Context, id string, src *sourceProjec
 		record.Status = captureFailed
 		record.Error = err.Error()
 		_ = e.writeCapture(record)
-		e.removeCaptureResources(context.WithoutCancel(ctx), id)
+		// The failed record stays, so a prune removes what this could not.
+		_ = e.removeCaptureResources(context.WithoutCancel(ctx), id)
 		return CaptureRecord{}, err
 	}
 	record.Status = captureReady
@@ -211,7 +212,7 @@ type redisCapture struct {
 }
 
 func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *CaptureRecord, opts captureOptions) (err error) {
-	labels := map[string]string{labelCapture: record.ID}
+	labels := e.captureLabels(record.ID)
 	var writers, pgServices, redisServices []*sourceService
 	for _, name := range sortedKeys(src.Services) {
 		service := src.Services[name]
@@ -756,13 +757,18 @@ func (e *Engine) measureVolumes(ctx context.Context, record *CaptureRecord) int6
 }
 
 // removeCaptureResources deletes everything labelled with the capture.
-func (e *Engine) removeCaptureResources(ctx context.Context, id string) {
-	if ids, _ := e.labelled(ctx, "container", labelCapture+"="+id); len(ids) > 0 {
-		_, _ = e.docker.Output(ctx, append([]string{"rm", "-f"}, ids...)...)
+func (e *Engine) removeCaptureResources(ctx context.Context, id string) error {
+	ids, err := e.labelled(ctx, "container", labelCapture+"="+id)
+	if err == nil && len(ids) > 0 {
+		_, err = e.docker.Output(ctx, append([]string{"rm", "-f"}, ids...)...)
 	}
-	if names, _ := e.labelled(ctx, "volume", labelCapture+"="+id); len(names) > 0 {
-		_, _ = e.docker.Output(ctx, append([]string{"volume", "rm", "-f"}, names...)...)
+	names, volumeErr := e.labelled(ctx, "volume", labelCapture+"="+id)
+	if volumeErr == nil && len(names) > 0 {
+		// With -f, Docker forgets a volume and its labels even when its driver
+		// could not delete the data, so no later prune would find it.
+		_, volumeErr = e.docker.Output(ctx, append([]string{"volume", "rm"}, names...)...)
 	}
+	return errors.Join(err, volumeErr)
 }
 
 func jitter(d time.Duration) time.Duration {
