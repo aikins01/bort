@@ -259,9 +259,11 @@ func (e *Engine) copyVolume(ctx context.Context, src, dst string, labels map[str
 }
 
 // rsyncArgs preserve owners, modes, hard links, ACLs and xattrs, except
-// SELinux labels, which are host- and path-specific.
+// SELinux labels, which are host- and path-specific. rsync skips a file whose
+// size and modification time match, and by default it compares whole seconds,
+// so it would keep the old contents of a file that changed twice in a second.
 func rsyncArgs(src, dst string) []string {
-	return []string{"rsync", "-aHAX", "--numeric-ids", "--filter=-x security.selinux", "--delete", src, dst}
+	return []string{"rsync", "-aHAX", "--numeric-ids", "--filter=-x security.selinux", "--delete", "--modify-window=-1", src, dst}
 }
 
 func (e *Engine) checkLiveLock() error {

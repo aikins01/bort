@@ -29,6 +29,7 @@ const (
 	labelSourceProject = "bort.fork.source-project"
 	labelService       = "bort.service"
 	labelCapture       = "bort.capture"
+	labelCaptureOwner  = "bort.capture.owner"
 )
 
 // StateDir resolves where fork records live: $BORT_STATE_DIR, otherwise the

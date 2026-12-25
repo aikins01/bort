@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +26,8 @@ type fakeDocker struct {
 	mu     sync.Mutex
 	log    []string
 	failAt string
+	// rsyncExits is the exit code of the nth rsync, counted from 1.
+	rsyncExits map[int]int
 	// lockTimeouts makes the first n LOCK TABLE statements time out.
 	lockTimeouts int
 	// roleChanges makes the first n role listings after the thaw differ
@@ -67,6 +71,9 @@ func (f *fakeDocker) step(args []string) string {
 		return "pause"
 	case args[0] == "unpause":
 		return "unpause"
+	case args[0] == "volume":
+		// Its owner label holds the state directory, which is named after the test.
+		return "volume"
 	case args[0] == "run" && args[1] == "-d" && strings.Contains(joined, "sleep"):
 		return "helper"
 	case strings.Contains(joined, "rsync"):
@@ -95,6 +102,9 @@ func (f *fakeDocker) Output(ctx context.Context, args ...string) ([]byte, error)
 	}
 	if step == f.failAt || step == "rsync" && f.failAt == "rsync2" && f.count("rsync") > 1 {
 		return nil, fmt.Errorf("injected failure at %s", step)
+	}
+	if code := f.rsyncExits[f.count("rsync")]; step == "rsync" && code != 0 {
+		return nil, fmt.Errorf("docker exec rsync: %w", exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run())
 	}
 	if step == "unpause" && f.unpauseErr != nil {
 		return nil, f.unpauseErr
@@ -338,6 +348,33 @@ func TestCaptureUnpausesOnEveryErrorAfterPause(t *testing.T) {
 				t.Fatalf("a Postgres session of the capture was left open: %v", log)
 			}
 		})
+	}
+}
+
+func TestCaptureAllowsSkippedFilesOnlyWhileWritersRun(t *testing.T) {
+	for _, test := range []struct {
+		pass, code int
+		want       string
+	}{
+		{1, 24, "injected failure at prepare"},
+		{1, 23, "injected failure at prepare"},
+		{1, 11, "first copy pass"},
+		{2, 24, "second copy pass"},
+		{2, 23, "second copy pass"},
+	} {
+		d := &fakeDocker{t: t, failAt: "prepare", rsyncExits: map[int]int{test.pass: test.code}}
+		e := testEngine(t, d)
+		reported := false
+		e.progress = func(event Event) {
+			reported = reported || strings.Contains(event.Message, fmt.Sprintf("exit status %d", test.code))
+		}
+		_, _, err := e.capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second})
+		if err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("rsync exit %d in pass %d = %v, want %q", test.code, test.pass, err, test.want)
+		}
+		if want := test.pass == 1 && test.code == 23; reported != want {
+			t.Errorf("rsync exit %d in pass %d reported as progress = %t, want %t", test.code, test.pass, reported, want)
+		}
 	}
 }
 
@@ -699,14 +736,239 @@ func TestGarbageCollectionWaitsForAClone(t *testing.T) {
 	if err != nil || capture.ID != "c-1" {
 		t.Fatalf("lockReadyCapture = %v, %v", capture, err)
 	}
-	if e.gcCapture(context.Background(), "c-1") {
+	if removed, _ := e.gcCapture(context.Background(), "c-1"); removed {
 		t.Fatal("garbage collection removed a capture while a fork held its shared lock")
 	}
 	lock.Release()
-	if !e.gcCapture(context.Background(), "c-1") {
-		t.Fatal("garbage collection kept an unreferenced, unlocked implicit capture")
+	if removed, err := e.gcCapture(context.Background(), "c-1"); !removed {
+		t.Fatalf("garbage collection kept an unreferenced, unlocked implicit capture: %v", err)
 	}
 	if _, _, err := e.lockReadyCapture("c-1"); err == nil {
 		t.Fatal("a removed capture was handed to a fork")
+	}
+}
+
+// volumeDocker is an engine that holds one volume per capture, labelled with
+// its owner. forks maps a capture to the fork whose volume was cloned from it.
+type volumeDocker struct {
+	*fakeDocker
+	owners, forks map[string]string
+	inUse         string
+	onRemove      func(id string)
+	created       [][]string
+}
+
+func (d *volumeDocker) Output(ctx context.Context, args ...string) ([]byte, error) {
+	if args[0] == "volume" && args[1] == "create" {
+		d.created = append(d.created, args)
+	}
+	if args[0] != "volume" || args[1] != "ls" && args[1] != "rm" {
+		return d.fakeDocker.Output(ctx, args...)
+	}
+	if args[1] == "rm" {
+		for _, id := range args[2:] {
+			if id == d.inUse {
+				return nil, errors.New("volume is in use")
+			}
+			if _, ok := d.owners[id]; !ok {
+				return nil, fmt.Errorf("no such volume: %s", id)
+			}
+			delete(d.owners, id)
+			if d.onRemove != nil {
+				d.onRemove(id)
+			}
+		}
+		return nil, nil
+	}
+	filter := args[slices.Index(args, "--filter")+1]
+	label, id, exact := strings.Cut(strings.TrimPrefix(filter, "label="), "=")
+	if label == labelForkCapture {
+		return []byte(d.forks[id] + "\n"), nil
+	}
+	var out string
+	for _, volume := range sortedKeys(d.owners) {
+		switch {
+		case exact && volume == id:
+			out += volume + "\n"
+		case !exact && strings.Contains(args[len(args)-1], `"`+labelCaptureOwner+`"`):
+			out += fmt.Sprintf("%s %q\n", volume, d.owners[volume])
+		case !exact:
+			out += volume + "\n"
+		}
+	}
+	return []byte(out), nil
+}
+
+func TestPruneRemovesOnlyItsOwnUnusedCaptures(t *testing.T) {
+	d := &volumeDocker{
+		fakeDocker: &fakeDocker{t: t},
+		owners:     map[string]string{"c-mine": "", "c-forked": "", "c-cloning": "", "c-other": ""},
+		forks:      map[string]string{"c-forked": "try"},
+		inUse:      "c-mine",
+	}
+	e := testEngine(t, d)
+	for _, id := range []string{"c-mine", "c-forked", "c-cloning"} {
+		if err := e.writeCapture(CaptureRecord{APIVersion: captureAPIVersion, ID: id, SourceProject: "shop", Status: captureReady}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, cloning, err := e.lockReadyCapture("c-cloning")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cloning.Release()
+
+	// A capture Docker could not remove must stay findable but unusable.
+	if removed, err := e.Prune(context.Background()); err == nil || len(removed) != 0 {
+		t.Fatalf("prune of a volume in use = %v, %v, want an error", removed, err)
+	}
+	if _, lock, err := e.lockReadyCapture("c-mine"); err == nil {
+		lock.Release()
+		t.Fatal("a half-removed capture was handed to a fork")
+	}
+
+	d.inUse = ""
+	removed, err := e.Prune(context.Background())
+	if err != nil || strings.Join(removed, ",") != "c-mine" {
+		t.Fatalf("second prune = %v, %v, want c-mine", removed, err)
+	}
+	if got := strings.Join(sortedKeys(d.owners), ","); got != "c-cloning,c-forked,c-other" {
+		t.Fatalf("captures left = %s", got)
+	}
+	for id, want := range map[string]bool{"c-mine": false, "c-forked": true, "c-cloning": true} {
+		if _, ok, err := e.readCapture(id); ok != want || err != nil {
+			t.Errorf("record of %s exists = %t, %v, want %t", id, ok, err, want)
+		}
+	}
+}
+
+func TestPruneWorksWhenItsRecordCannotBeWritten(t *testing.T) {
+	for _, inUse := range []string{"", "c-1"} {
+		d := &volumeDocker{fakeDocker: &fakeDocker{t: t}, owners: map[string]string{"c-1": ""}, inUse: inUse}
+		e := testEngine(t, d)
+		// A directory in the record's place fails the write, as a full disk would.
+		path := filepath.Join(e.captureDir("c-1"), "capture.json")
+		if err := os.MkdirAll(filepath.Join(path, "x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		err := e.deleteCapture(context.Background(), CaptureRecord{APIVersion: captureAPIVersion, ID: "c-1", Status: captureReady})
+		if failed := err != nil; failed != (inUse != "") || len(d.owners) != len(inUse)/len("c-1") {
+			t.Errorf("deleteCapture with %q in use = %v, volumes left %v", inUse, err, d.owners)
+		}
+		if inUse != "" && !strings.Contains(err.Error(), "`bort captures prune --orphans c-1`") {
+			t.Errorf("the error does not say how to finish: %v", err)
+		}
+		// What is left must not be offered to a fork as a ready capture.
+		if _, err := os.Stat(e.captureDir("c-1")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the record outlived a removal that could not mark it: %v", err)
+		}
+	}
+}
+
+func TestCaptureVolumesNameTheirOwner(t *testing.T) {
+	d := &volumeDocker{fakeDocker: &fakeDocker{t: t, failAt: "prepare"}, owners: map[string]string{}}
+	e := testEngine(t, d)
+	if _, _, err := e.capture(context.Background(), testSource(), nil, captureOptions{MaxFreeze: 10 * time.Second}); err == nil {
+		t.Fatal("the injected prepare failure was ignored")
+	}
+	if len(d.created) != 2 {
+		t.Fatalf("created volumes %v, want a copied one and a prepared one", d.created)
+	}
+	for _, args := range d.created {
+		if joined := strings.Join(args, " "); !strings.Contains(joined, "--label bort.capture.owner=") || !strings.Contains(joined, ":"+e.dir+" ") {
+			t.Errorf("volume create %v does not name the state directory", args)
+		}
+	}
+}
+
+func TestPruneOrphansRemovesOnlyNamedUnusedCaptures(t *testing.T) {
+	d := &volumeDocker{fakeDocker: &fakeDocker{t: t}, owners: map[string]string{}, forks: map[string]string{"c-forked": "try"}}
+	e := testEngine(t, d)
+	live := newEngine(d, "", "engine-test", t.TempDir())
+	unreadable := newEngine(d, "", "engine-test", t.TempDir())
+	// A file where the captures directory belongs makes the lookup fail
+	// without showing whether the record is gone.
+	if err := os.MkdirAll(unreadable.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unreadable.dir, "captures"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for id, owner := range map[string]*Engine{"c-mine": e, "c-live": live} {
+		if err := owner.writeCapture(CaptureRecord{APIVersion: captureAPIVersion, ID: id, Status: captureCapturing}); err != nil {
+			t.Fatal(err)
+		}
+		d.owners[id] = owner.captureLabels(id)[labelCaptureOwner]
+	}
+	d.owners["c-unreadable"] = unreadable.captureLabels("c-unreadable")[labelCaptureOwner]
+	d.owners["c-moved"] = "laptop:/gone/engine-test"
+	d.owners["c-gone"] = "laptop:/gone/engine-test"
+	d.owners["c-forked"] = "laptop:/gone/engine-test"
+	d.owners["c-old"] = ""
+	// A state directory that moved still records captures labelled with its
+	// old path.
+	if err := e.writeCapture(CaptureRecord{APIVersion: captureAPIVersion, ID: "c-renamed", Status: captureReady}); err != nil {
+		t.Fatal(err)
+	}
+	d.owners["c-renamed"] = "laptop:/gone/engine-test"
+	d.owners["c-stuck"] = "laptop:/gone/engine-test"
+	d.inUse = "c-stuck"
+
+	orphans, err := e.Orphans(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed []string
+	for _, orphan := range orphans {
+		listed = append(listed, fmt.Sprintf("%s blocked=%t", orphan.ID, orphan.Blocked != ""))
+	}
+	if got := strings.Join(listed, ","); got != "c-forked blocked=true,c-gone blocked=false,c-moved blocked=false,c-old blocked=false,c-stuck blocked=false,c-unreadable blocked=true" {
+		t.Fatalf("Orphans = %s", got)
+	}
+
+	removed, err := e.PruneOrphans(context.Background(), []string{"c-gone", "c-gone", "c-old", "c-mine", "c-live", "c-renamed", "c-forked", "c-forked", "c-unreadable", "c-stuck", "c-typo"})
+	if err == nil || strings.Join(removed, ",") != "c-gone,c-old" {
+		t.Fatalf("PruneOrphans = %v, %v", removed, err)
+	}
+	for _, want := range []string{
+		"capture c-mine was kept: it is not orphaned, " + e.dir,
+		"capture c-live was kept: it is not orphaned, " + live.dir,
+		"capture c-renamed was kept: it is not orphaned, " + e.dir,
+		"capture c-forked was kept: used by fork try",
+		"capture c-unreadable was kept: its record cannot be checked",
+		"remove capture c-stuck: volume is in use",
+		"no volumes of a capture c-typo",
+	} {
+		if strings.Count(err.Error(), want) != 1 {
+			t.Errorf("the error does not say once %q: %v", want, err)
+		}
+	}
+	if got := strings.Join(sortedKeys(d.owners), ","); got != "c-forked,c-live,c-mine,c-moved,c-renamed,c-stuck,c-unreadable" {
+		t.Fatalf("captures left = %s", got)
+	}
+}
+
+func TestPruneOrphansKeepsACaptureAForkStartedUsing(t *testing.T) {
+	d := &volumeDocker{fakeDocker: &fakeDocker{t: t}, owners: map[string]string{"c-1": "", "c-2": ""}, forks: map[string]string{}}
+	d.onRemove = func(string) { d.forks["c-2"] = "try" }
+	removed, err := testEngine(t, d).PruneOrphans(context.Background(), []string{"c-1", "c-2"})
+	if err == nil || strings.Join(removed, ",") != "c-1" || !strings.Contains(err.Error(), "used by fork try") {
+		t.Fatalf("PruneOrphans = %v, %v, want c-2 kept for the fork", removed, err)
+	}
+}
+
+func TestDiscardReportsACaptureItCouldNotRemove(t *testing.T) {
+	d := &volumeDocker{fakeDocker: &fakeDocker{t: t}, owners: map[string]string{"c-1": ""}, inUse: "c-1"}
+	e := testEngine(t, d)
+	if err := e.writeCapture(CaptureRecord{APIVersion: captureAPIVersion, ID: "c-1", Status: captureReady, Implicit: true}); err != nil {
+		t.Fatal(err)
+	}
+	record := ForkRecord{APIVersion: forkAPIVersion, Name: "try", Endpoint: e.endpoint, State: StateInfo{CaptureID: "c-1"}}
+	if err := writeJSONAtomic(e.forkRecordPath("try"), record); err != nil {
+		t.Fatal(err)
+	}
+	result, err := e.Discard(context.Background(), "try", false)
+	if err != nil || result.CaptureRemoved != "" || !strings.Contains(result.CaptureError, "volume is in use; run `bort captures prune` to retry") {
+		t.Fatalf("Discard = %+v, %v", result, err)
 	}
 }
