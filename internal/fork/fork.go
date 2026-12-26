@@ -128,7 +128,7 @@ func (e *Engine) Fork(ctx context.Context, opts ForkOptions) (View, error) {
 func (e *Engine) lockFork(name string) (*fileLock, error) {
 	lock, err := tryLock(e.lockPath("fork-"+name), true)
 	if errors.Is(err, errLockBusy) {
-		return nil, &Error{Code: "fork_busy", Message: fmt.Sprintf("another command is creating or discarding fork %s; stop it or wait for it", name), RetryAfterSeconds: 30, ExitCode: ExitBusy}
+		return nil, &Error{Code: "fork_busy", Message: fmt.Sprintf("another command is creating, rebuilding or discarding fork %s; stop it or wait for it", name), RetryAfterSeconds: 30, ExitCode: ExitBusy}
 	}
 	return lock, err
 }
@@ -464,7 +464,11 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		if err := writeJSONAtomic(buildPath, build); err != nil {
 			return View{}, err
 		}
-		if err := e.buildImages(ctx, name, buildPath, workingDir, envFiles, sortedKeys(build["services"].(map[string]any)), src != nil); err != nil {
+		hint := "To run the source's images instead, pass --no-build."
+		if src == nil {
+			hint = "To run the project's existing images instead, start it and pass --no-build."
+		}
+		if err := e.buildImages(ctx, name, buildPath, workingDir, envFiles, sortedKeys(build["services"].(map[string]any)), "The worktree holds only committed files and the ignored ones Bort copies.", hint); err != nil {
 			return View{}, err
 		}
 	}
@@ -493,14 +497,6 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		b.record.Warnings = append(b.record.Warnings, fmt.Sprintf("capture %s has no data for %s, which started empty; a service may have been stopped when it was taken", b.capture.ID, strings.Join(empty, ", ")))
 	}
 	b.captureLock.Release()
-	if err := writeJSONAtomic(composePath, compose); err != nil {
-		return View{}, err
-	}
-	if err := writeJSONAtomic(e.forkRecordPath(name), b.record); err != nil {
-		return View{}, err
-	}
-	_ = os.Remove(filepath.Join(e.forkDir(name), "reserved"))
-	e.phase("start", "starting "+forkProject(name))
 	// Compose leaves the value of a secret read from the environment out of
 	// what it renders, so it needs the env files again. It must not get the
 	// project directory: a fork run from the worktree would then take this
@@ -513,8 +509,28 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 			envFiles = []string{path}
 		}
 	}
+	b.record.WorkingDir, b.record.EnvFiles = workingDir, envFiles
+	if err := writeJSONAtomic(composePath, compose); err != nil {
+		return View{}, err
+	}
+	if err := writeJSONAtomic(e.forkRecordPath(name), b.record); err != nil {
+		return View{}, err
+	}
+	_ = os.Remove(filepath.Join(e.forkDir(name), "reserved"))
+	e.phase("start", "starting "+forkProject(name))
 	if err := e.docker.Run(ctx, nil, nil, append(composeArgs(forkProject(name), "", []string{composePath}, envFiles), "up", "-d")...); err != nil {
 		return View{}, fmt.Errorf("start the fork: %w", err)
+	}
+	var started forkCompose
+	if err := readJSON(composePath, &started); err != nil {
+		return View{}, err
+	}
+	// A service missing from the fingerprints only restarts on the next
+	// rebuild, so an image Docker failed to inspect needs no error here.
+	if b.record.Started, _ = e.startedImages(ctx, name, started); len(b.record.Started) > 0 {
+		if err := writeJSONAtomic(e.forkRecordPath(name), b.record); err != nil {
+			return View{}, err
+		}
 	}
 	return e.view(ctx, b.record), nil
 }
@@ -784,6 +800,10 @@ func (e *Engine) removeStack(ctx context.Context, name, composePath string) {
 	}
 	if images, _ := e.forkImages(ctx, name); len(images) > 0 {
 		_, _ = e.docker.Output(ctx, append([]string{"image", "rm", "-f"}, images...)...)
+	}
+	// Images a rebuild replaced have no tag to find them by.
+	if record, ok, _ := e.readFork(name); ok {
+		e.removeUnused(ctx, record.Replaced)
 	}
 }
 

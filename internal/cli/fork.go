@@ -265,6 +265,46 @@ func runDiscard(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	})
 }
 
+func runRebuild(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("rebuild", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var flags forkFlags
+	flags.register(fs)
+	positional, err := parseInterleaved(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := checkOutputFormat("rebuild", flags.format); err != nil {
+		return err
+	}
+	if len(positional) != 2 {
+		return errors.New("usage: bort rebuild <name> <service> [--json]")
+	}
+	engine, err := openForkEngine(ctx, flags, stderr)
+	if err != nil {
+		return finishFork(stdout, flags, nil, err, nil)
+	}
+	result, err := engine.Rebuild(ctx, positional[0], positional[1])
+	var report any = result
+	var forkErr *fork.Error
+	if errors.As(err, &forkErr) && forkErr.Code == "restart_failed" {
+		// The new images exist, and scripts need to know which.
+		report = partialResult{"name": result.Name, "built": result.Built}
+	}
+	return finishFork(stdout, flags, report, err, func(w io.Writer) {
+		st := newStyler(w)
+		fmt.Fprintf(w, "%s built %s for %s from its worktree\n", st.glyph("✓", sevGood), strings.Join(result.Built, ", "), st.emph(result.Name))
+		if err != nil {
+			return
+		}
+		if len(result.Restarted) == 0 {
+			fmt.Fprintln(w, "  no image changed, so nothing was restarted")
+		} else {
+			fmt.Fprintf(w, "  restarted %s; its data is unchanged\n", strings.Join(result.Restarted, ", "))
+		}
+	})
+}
+
 func runCaptures(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("captures", flag.ContinueOnError)
 	fs.SetOutput(stderr)

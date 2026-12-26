@@ -75,6 +75,8 @@ func RunWithInput(ctx context.Context, args []string, stdin io.Reader, stdout, s
 		return runFork(ctx, args[1:], stdout, stderr)
 	case "forks":
 		return runForks(ctx, args[1:], stdout, stderr)
+	case "rebuild":
+		return runRebuild(ctx, args[1:], stdout, stderr)
 	case "discard":
 		return runDiscard(ctx, args[1:], stdout, stderr)
 	case "captures":
@@ -111,6 +113,7 @@ func writePrimaryHelp(w io.Writer, st *styler) {
 	writeHelpSection(w, st, "Forks:", []helpLine{
 		{verb: "bort fork [path] --name <name>", desc: "fork a running compose project into an isolated copy"},
 		{verb: "bort forks", desc: "list forks with their URLs and connection details"},
+		{verb: "bort rebuild <name> <service>", desc: "build a service of a fork again from its worktree and restart it on the same data"},
 		{verb: "bort discard <name>", desc: "remove a fork, keeping unpushed work"},
 		{verb: "bort captures [prune [--orphans]]", desc: "list captures, or remove recorded ones no fork uses; --orphans lists unrecorded ones"},
 	})

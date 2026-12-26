@@ -96,20 +96,32 @@ func refuse(code, format string, args ...any) error {
 
 // ForkRecord is fork.json.
 type ForkRecord struct {
-	APIVersion    string            `json:"apiVersion"`
-	Name          string            `json:"name"`
-	Kind          string            `json:"kind"`
-	Project       string            `json:"project"`
-	SourceProject string            `json:"sourceProject,omitempty"`
-	CreatedAt     time.Time         `json:"createdAt"`
-	Endpoint      string            `json:"endpoint"`
-	EngineID      string            `json:"engineId"`
-	State         StateInfo         `json:"state"`
-	Workspace     *WorkspaceRecord  `json:"workspace,omitempty"`
-	ComposeFile   string            `json:"composeFile"`
-	Services      []ServiceRecord   `json:"services,omitempty"`
-	Volumes       map[string]string `json:"volumes,omitempty"`
-	Warnings      []string          `json:"warnings,omitempty"`
+	APIVersion    string           `json:"apiVersion"`
+	Name          string           `json:"name"`
+	Kind          string           `json:"kind"`
+	Project       string           `json:"project"`
+	SourceProject string           `json:"sourceProject,omitempty"`
+	CreatedAt     time.Time        `json:"createdAt"`
+	Endpoint      string           `json:"endpoint"`
+	EngineID      string           `json:"engineId"`
+	State         StateInfo        `json:"state"`
+	Workspace     *WorkspaceRecord `json:"workspace,omitempty"`
+	ComposeFile   string           `json:"composeFile"`
+	// WorkingDir is the project directory a rebuild builds in. EnvFiles are
+	// the env files its build and restart need again, because compose leaves
+	// secrets read from the environment out of what it renders.
+	WorkingDir string   `json:"workingDir,omitempty"`
+	EnvFiles   []string `json:"envFiles,omitempty"`
+	// Started fingerprints, for each service that runs or mounts an image
+	// built for the fork, the images it last started on. A rebuild restarts
+	// the services whose images no longer match.
+	Started map[string]string `json:"started,omitempty"`
+	// Replaced lists images a rebuild replaced that Bort has not removed yet,
+	// because a container still used them or the restart failed.
+	Replaced []string          `json:"replaced,omitempty"`
+	Services []ServiceRecord   `json:"services,omitempty"`
+	Volumes  map[string]string `json:"volumes,omitempty"`
+	Warnings []string          `json:"warnings,omitempty"`
 }
 
 type StateInfo struct {
