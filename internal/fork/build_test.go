@@ -3,12 +3,15 @@
 package fork
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -293,5 +296,165 @@ func TestChangedServices(t *testing.T) {
 	}
 	if got := changedServices(before, before); len(got) > 0 {
 		t.Errorf("unchanged containers count as changed: %v", got)
+	}
+}
+
+// imageDocker builds by giving the named services' images new content and
+// IDs. Those listed in cached keep both, and those in attested get only a new
+// ID, as BuildKit's provenance record gives them.
+type imageDocker struct {
+	*fakeDocker
+	ids              map[string]string
+	cached, attested []string
+	failUp           bool
+	// reverted gives a build the image IDs it gives back, as when the code
+	// is changed back.
+	reverted map[string]string
+	runs     [][]string
+}
+
+func (d *imageDocker) Output(ctx context.Context, args ...string) ([]byte, error) {
+	switch {
+	case args[0] == "image" && args[1] == "inspect" && slices.Contains(args, "{{len .RepoTags}}"):
+		if strings.HasPrefix(args[len(args)-1], "sha256:public") {
+			return []byte("1\n"), nil
+		}
+		return []byte("0\n"), nil
+	case args[0] == "image" && args[1] == "inspect":
+		ref := args[len(args)-1]
+		if id, ok := d.ids[ref]; ok {
+			ref = id
+		}
+		return []byte(ref + " " + strings.ReplaceAll(ref, "*", "") + "\n"), nil
+	case args[0] == "image" && args[1] == "rm", slices.Contains(args, "version"):
+		d.runs = append(d.runs, args)
+		return []byte("2.40.0\n"), nil
+	case args[0] == "ps":
+		service := strings.TrimPrefix(args[len(args)-1], "label=com.docker.compose.service=")
+		return []byte(service + "\n"), nil
+	case args[0] == "inspect":
+		// Each container runs the image its service started on.
+		image := map[string]string{"web": "sha256:w", "worker": "sha256:w"}[args[len(args)-1]]
+		return []byte(cmp.Or(image, "sha256:public-"+args[len(args)-1]) + "\n"), nil
+	}
+	return d.fakeDocker.Output(ctx, args...)
+}
+
+func (d *imageDocker) Run(_ context.Context, _ io.Reader, _ io.Writer, args ...string) error {
+	d.runs = append(d.runs, args)
+	if slices.Contains(args, "up") && d.failUp {
+		return errors.New("required variable TOKEN is missing a value")
+	}
+	if i := slices.Index(args, "build"); i >= 0 {
+		for _, service := range args[i+1:] {
+			switch {
+			case d.reverted[service] != "":
+				d.ids[forkImage("try", service)] = d.reverted[service]
+			case slices.Contains(d.attested, service):
+				d.ids[forkImage("try", service)] += "*"
+			case !slices.Contains(d.cached, service):
+				d.ids[forkImage("try", service)] += "'"
+			}
+		}
+	}
+	return nil
+}
+
+// A rebuild must build what the service builds on and what builds on it,
+// restart exactly the services whose images differ from the ones they started
+// on, with the ones sharing their namespaces, and leave data stores alone.
+func TestRebuildRestartsWhatUsesTheNewImages(t *testing.T) {
+	d := &imageDocker{fakeDocker: &fakeDocker{t: t}, ids: map[string]string{"bort-fork-try:base": "sha256:b", "bort-fork-try:web": "sha256:w", "bort-fork-try:tool": "sha256:t"}}
+	e := testEngine(t, d)
+	dir := e.forkDir("try")
+	write := func(file string, value any) {
+		if err := writeJSONAtomic(filepath.Join(dir, file), value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("build.json", map[string]any{"services": map[string]any{
+		"base": map[string]any{"build": map[string]any{}},
+		"web":  map[string]any{"build": map[string]any{"additional_contexts": map[string]any{"shop/base": "service:base"}}},
+		"tool": map[string]any{"build": map[string]any{}},
+	}})
+	compose := map[string]any{"services": map[string]any{
+		"web":    map[string]any{"image": "bort-fork-try:web"},
+		"worker": map[string]any{"image": "bort-fork-try:web"},
+		"proxy":  map[string]any{"image": "nginx", "network_mode": "service:web"},
+		"job":    map[string]any{"image": "alpine", "volumes": []any{map[string]any{"type": "image", "source": "bort-fork-try:base"}}},
+		"helper": map[string]any{"image": "bort-fork-try:tool"},
+		"db":     map[string]any{"image": "sha256:pg"},
+	}}
+	write("compose.json", compose)
+	var started forkCompose
+	if err := readJSON(filepath.Join(dir, "compose.json"), &started); err != nil {
+		t.Fatal(err)
+	}
+	fingerprints, err := e.startedImages(context.Background(), "try", started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := ForkRecord{APIVersion: forkAPIVersion, Name: "try", Kind: KindWorkspace, Endpoint: e.endpoint, ComposeFile: filepath.Join(dir, "compose.json"),
+		Workspace: &WorkspaceRecord{Path: filepath.Join(dir, "worktree")}, WorkingDir: "/w", EnvFiles: []string{"/w/.env"}, Started: fingerprints}
+	write("fork.json", record)
+	joined := func(args []string) string { return strings.Join(args, " ") }
+	commands := func() (build, up string, removed []string) {
+		for _, args := range d.runs {
+			switch {
+			case slices.Contains(args, "build"):
+				build = joined(args)
+			case slices.Contains(args, "up"):
+				up = joined(args)
+			case args[0] == "image":
+				removed = append(removed, args[2])
+			}
+		}
+		return build, up, removed
+	}
+
+	// web builds on base, so base is built too; the restart fails.
+	d.failUp = true
+	result, err := e.Rebuild(context.Background(), "try", "web")
+	var forkErr *Error
+	if !errors.As(err, &forkErr) || forkErr.Code != "restart_failed" || fmt.Sprint(result.Built) != "[base web]" {
+		t.Fatalf("rebuild with a failing restart = %+v, %v", result, err)
+	}
+	build, up, removed := commands()
+	if !strings.HasSuffix(build, "--env-file /w/.env --progress plain build base web") || !strings.Contains(build, "--project-directory /w") {
+		t.Errorf("build = %q", build)
+	}
+	if !strings.HasSuffix(up, "--env-file /w/.env up -d --no-deps --force-recreate job proxy web worker") {
+		t.Errorf("up = %q", up)
+	}
+	if len(removed) != 0 {
+		t.Errorf("removed images %v before the restart succeeded", removed)
+	}
+
+	// The failed restart may have removed the old containers, so after the
+	// change is reverted the retry restarts them, then removes the images
+	// the failed rebuild built.
+	d.runs, d.failUp, d.reverted = nil, false, map[string]string{"base": "sha256:b", "web": "sha256:w"}
+	result, err = e.Rebuild(context.Background(), "try", "base")
+	if err != nil || fmt.Sprint(result.Built, result.Restarted) != "[base web] [job proxy web worker]" {
+		t.Fatalf("retry = %+v, %v; want base and web built, and job, proxy, web and worker restarted", result, err)
+	}
+	if _, _, removed := commands(); fmt.Sprint(removed) != "[sha256:b' sha256:w']" {
+		t.Errorf("removed images %v, want the ones the failed rebuild built", removed)
+	}
+
+	// Nothing changed since, so nothing restarts, even when the build gave
+	// the same image a new ID.
+	d.runs, d.reverted, d.cached, d.attested = nil, nil, []string{"base"}, []string{"web"}
+	if result, err := e.Rebuild(context.Background(), "try", "web"); err != nil || len(result.Restarted) != 0 || slices.ContainsFunc(d.runs, func(args []string) bool { return slices.Contains(args, "up") }) {
+		t.Fatalf("rebuild without changes = %+v, %v, runs %v", result, err, d.runs)
+	}
+
+	if _, err := e.Rebuild(context.Background(), "try", "db"); !errors.As(err, &forkErr) || forkErr.Code != "not_built" || !strings.Contains(err.Error(), "base, tool, web") {
+		t.Fatalf("rebuild of a data store = %v", err)
+	}
+	record.Workspace = nil
+	write("fork.json", record)
+	if _, err := e.Rebuild(context.Background(), "try", "web"); !errors.As(err, &forkErr) || forkErr.Code != "not_built" || !strings.Contains(err.Error(), "stack fork") {
+		t.Fatalf("rebuild of a stack fork = %v", err)
 	}
 }

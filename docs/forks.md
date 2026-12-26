@@ -6,6 +6,7 @@ A fork is an isolated copy of a running Docker Compose project: its code, servic
 cd ~/shop                        # a git repository whose compose stack is running
 bort fork --name try-checkout    # worktree, captured data, isolated stack
 bort forks --json                # URLs and connection details
+bort rebuild try-checkout web    # run new code in the fork on the same data
 bort discard try-checkout        # remove it, keeping unpushed work
 ```
 
@@ -66,11 +67,19 @@ Passwords are never printed. Forks keep the source's credentials.
 | `capture:<id>` | Clone that capture. `bort captures` lists them. |
 | `empty` | Fresh volumes, initialized by the images. |
 
-When several forks of one project start together, one captures and the others wait and join it. A fork that waits longer than `--wait-timeout` exits with code 75 and the error code `capture_busy`. `bort fork` and `bort discard` also exit with 75, and the error code `fork_busy`, while another command is creating or discarding a fork of that name.
+When several forks of one project start together, one captures and the others wait and join it. A fork that waits longer than `--wait-timeout` exits with code 75 and the error code `capture_busy`. `bort fork`, `bort rebuild` and `bort discard` also exit with 75, and the error code `fork_busy`, while another command is creating, rebuilding or discarding a fork of that name.
+
+## Rebuilding
+
+`bort rebuild <name> <service>` builds a service again from the fork's worktree, including uncommitted changes there, and restarts it on the data the fork already has. It also builds the services that service's build starts from or copies, and every service built from those. Bort restarts each service whose images differ from the ones it last started on, together with any service that shares its network, IPC or PID namespace or takes its volumes. Volumes and the other containers stay as they are. A failed build ends with `build_failed`, and the fork keeps running its current images. A failed restart ends with `restart_failed`; the new images are built, and running the same command again restarts those services, even if you changed the code back in the meantime. Bort removes the replaced images once no tag or container uses them, or else when you discard the fork.
+
+A rebuild uses the build definitions the fork was made with. It reads Dockerfiles and build contexts again, but not the compose files, so a change to a `build` section or an inline Dockerfile needs a new fork. So does a Dockerfile that starts building from another service's image only after the fork was made: the rebuild would use the source's image, not the fork's. A build context outside the worktree, which `bort fork` warns about, is read as it is when you rebuild. Only services the fork built can be rebuilt: not a stack fork, a fork made with `--no-build`, or a Postgres or Redis that runs the source's image. A fork made by an earlier version of Bort fails with `fork_too_old`.
+
+A rebuild restarts only the services that use new images. If the fork's other containers stopped, for example after Docker restarted, they stay stopped.
 
 ## Discarding
 
-`bort discard <name>` removes the fork's containers, volumes and networks by label, and the images built for it by name. It deletes the worktree and branch only when they hold nothing that exists elsewhere: no uncommitted changes besides the copied files, no commits that no other branch or remote has, and no worktree lock. Otherwise it keeps them and says why; `--force-worktree` deletes them anyway. A capture is removed with its last fork, and `bort captures prune` removes any other capture no fork uses. It only removes captures recorded in its own state directory, because another one on the same Docker engine may still be using the rest.
+`bort discard <name>` removes the fork's containers, volumes and networks by label, the images built for it by name, and the older images a rebuild replaced. It deletes the worktree and branch only when they hold nothing that exists elsewhere: no uncommitted changes besides the copied files, no commits that no other branch or remote has, and no worktree lock. Otherwise it keeps them and says why; `--force-worktree` deletes them anyway. A capture is removed with its last fork, and `bort captures prune` removes any other capture no fork uses. It only removes captures recorded in its own state directory, because another one on the same Docker engine may still be using the rest.
 
 A state directory that was deleted leaves its captures behind. `bort captures prune --orphans` lists the captures that neither your state directory nor the one that made them records, and removes nothing. The list can include captures that are still in use, because a state directory may have moved, be on a disk that is not mounted, or be inside another container that shares the Docker engine. An `unknown` maker means that an older Bort made the capture, so Bort could not look for its record.
 
@@ -78,6 +87,6 @@ Remove the ones you know are unused by naming them: `bort captures prune --orpha
 
 ## Output for scripts and agents
 
-`fork`, `forks`, `discard` and `captures` accept `--json` (an alias for `--format json`). Stdout then carries one JSON document; a failure is `{"error": {"code": ..., "message": ...}}`. `captures prune` returns `removed`, a list of capture IDs. If it failed to remove some, or kept one you named with `--orphans`, the document has `removed` next to `error`, whose code is then `prune_incomplete`. A plain prune skips captures that are in use without reporting them. A prune that could not start has another code. `captures prune --orphans` without IDs returns `orphans`, each with its `id`, its `owner` if known, and `blocked` if Bort would refuse to remove it. `discard` sets `captureError` when it could not check or remove the fork's capture. Progress goes to stderr as one JSON object per line, with `event` set to `phase`, `waiting`, `joined` or `cloning`.
+`fork`, `forks`, `rebuild`, `discard` and `captures` accept `--json` (an alias for `--format json`). Stdout then carries one JSON document; a failure is `{"error": {"code": ..., "message": ...}}`. `captures prune` returns `removed`, a list of capture IDs. If it failed to remove some, or kept one you named with `--orphans`, the document has `removed` next to `error`, whose code is then `prune_incomplete`. A plain prune skips captures that are in use without reporting them. A prune that could not start has another code. `captures prune --orphans` without IDs returns `orphans`, each with its `id`, its `owner` if known, and `blocked` if Bort would refuse to remove it. `rebuild` returns `built` and `restarted`, the services it built and the ones it gave new containers; with `restart_failed`, the document also has `built`. `discard` sets `captureError` when it could not check or remove the fork's capture. Progress goes to stderr as one JSON object per line, with `event` set to `phase`, `waiting`, `joined` or `cloning`.
 
 Records live in `$BORT_STATE_DIR`, or by default `~/Library/Application Support/bort` on macOS and `${XDG_STATE_HOME:-~/.local/state}/bort` on Linux, under one directory per Docker engine.

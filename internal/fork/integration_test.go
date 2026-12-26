@@ -393,6 +393,11 @@ func TestIntegrationForkRunsItsOwnCode(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(s.repo, ".env"), []byte("TOKEN=hush-"+s.project+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The base also copies a committed file, which a rebuild reads again.
+	if err := os.WriteFile(filepath.Join(s.repo, "code.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, s.repo, "add", "code.txt")
 	replace("        FROM alpine:3\n", "        FROM "+s.project+"/base\n")
 	replace("  web:\n", `  Base:
     image: `+s.project+`/base
@@ -403,6 +408,7 @@ func TestIntegrationForkRunsItsOwnCode(t *testing.T) {
       dockerfile_inline: |
         FROM alpine:3
         RUN --mount=type=secret,id=token cp /run/secrets/token /version # `+s.project+`
+        COPY code.txt /code
   web:
 `)
 	replace("volumes:\n  pgdata:", "secrets:\n  token:\n    environment: TOKEN\nvolumes:\n  pgdata:")
@@ -422,6 +428,34 @@ func TestIntegrationForkRunsItsOwnCode(t *testing.T) {
 	}
 	if len(view.Warnings) != 0 {
 		t.Errorf("warnings = %v", view.Warnings)
+	}
+
+	// New code in the fork's worktree runs on the data the fork already has.
+	sql := func(query string) string {
+		return dockerOut(t, "exec", container(t, project, "db"), "psql", "-U", "app", "-d", "shop", "-Atc", query)
+	}
+	sql("insert into items(id) values ('fork-only')")
+	db := container(t, project, "db")
+	if err := os.WriteFile(filepath.Join(view.Workspace.Path, "code.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stderr strings.Builder
+	reply, err := s.run(&stderr, "rebuild", "it-code", "Base", "--json")
+	var rebuilt RebuildResult
+	if err != nil || json.Unmarshal(reply, &rebuilt) != nil {
+		t.Fatalf("bort rebuild: %v\n%s\n%s", err, reply, stderr.String())
+	}
+	if fmt.Sprint(rebuilt.Built, rebuilt.Restarted) != "[Base writer] [writer]" {
+		t.Errorf("rebuild built %v and restarted %v, want Base and writer built and the writer restarted", rebuilt.Built, rebuilt.Restarted)
+	}
+	if got := dockerOut(t, "exec", container(t, project, "writer"), "cat", "/code"); got != "v2" {
+		t.Errorf("after the rebuild the writer has /code %q, want v2", got)
+	}
+	if got := sql("select count(*) from items where id = 'fork-only'"); got != "1" || container(t, project, "db") != db {
+		t.Errorf("the rebuild replaced the database or lost its row: %s rows", got)
+	}
+	if lost := missing(captured, lines(dockerOut(t, "exec", container(t, project, "writer"), "sh", "-c", listUploads))); len(lost) > 0 {
+		t.Errorf("after the rebuild the writer does not see %d captured files", len(lost))
 	}
 	if now := dockerOut(t, "image", "inspect", "-f", "{{.Id}}", s.project+"-writer"); now != sourceImage {
 		t.Error("the fork's build moved the source's image tag")

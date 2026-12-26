@@ -14,5 +14,6 @@ var errForkUnix = errors.New("fork commands are Unix-only: Windows containers do
 func runFork(context.Context, []string, io.Writer, io.Writer) error     { return errForkUnix }
 func runForks(context.Context, []string, io.Writer, io.Writer) error    { return errForkUnix }
 func runDiscard(context.Context, []string, io.Writer, io.Writer) error  { return errForkUnix }
+func runRebuild(context.Context, []string, io.Writer, io.Writer) error  { return errForkUnix }
 func runCaptures(context.Context, []string, io.Writer, io.Writer) error { return errForkUnix }
 func runForkWatchdog([]string, io.Writer) error                         { return errForkUnix }
