@@ -40,8 +40,8 @@ func (e *Engine) forkImages(ctx context.Context, name string) ([]string, error) 
 // buildPlan says which services to build and which run an older image.
 type buildPlan struct {
 	Build []string
-	// Old lists services that run or mount the source's copy of an image the
-	// project builds, and OldStores those whose captured data needs theirs.
+	// Old names runtime images and image mounts skipped by --no-build.
+	// OldStores names services whose captured data needs the source image.
 	Old, OldStores []string
 }
 
@@ -101,9 +101,9 @@ func serviceImage(rendered renderedCompose, service string) string {
 // planBuilds decides which services to build. Compose does not record which
 // code an image was built from, so Bort cannot tell whether a service
 // changed. Unless noBuild is set it builds every service except captured
-// stores, and leaves unchanged ones to Docker's build cache. It points those
-// services, and any that reuse or mount a built image, at the fork's images.
-func planBuilds(rendered renderedCompose, fork string, services []string, stores map[string]storeMount, images map[string]string, noBuild bool) (buildPlan, error) {
+// stores and explicit replacements. Other services can still need those
+// builds as a base image or an image mount.
+func planBuilds(rendered renderedCompose, fork string, services []string, stores map[string]storeMount, images, replacements map[string]string, noBuild bool) (buildPlan, error) {
 	builders := imageBuilders(rendered, services)
 	var plan buildPlan
 	use := func(builder string) string {
@@ -121,7 +121,7 @@ func planBuilds(rendered renderedCompose, fork string, services []string, stores
 		_, store := stores[service]
 		old := false
 		switch {
-		case !built:
+		case !built || replacements[service] != "":
 		case store:
 			plan.OldStores = append(plan.OldStores, service)
 		case !noBuild:
@@ -137,7 +137,7 @@ func planBuilds(rendered renderedCompose, fork string, services []string, stores
 			source, _ := mount["source"].(string)
 			if builder, built := builders[familiarImage(source)]; mount["type"] == "image" && built {
 				if noBuild {
-					old = true
+					plan.Old = append(plan.Old, fmt.Sprintf("%s (mount %s)", service, source))
 				} else {
 					mount["source"] = use(builder)
 				}
@@ -153,10 +153,10 @@ func planBuilds(rendered renderedCompose, fork string, services []string, stores
 func (p buildPlan) warnings() []string {
 	var warnings []string
 	if len(p.Old) > 0 {
-		warnings = append(warnings, fmt.Sprintf("not built from the current code: %s; the fork runs the source's image, which may be older", strings.Join(p.Old, ", ")))
+		warnings = append(warnings, fmt.Sprintf("not built from the current code: %s; these images may be older", strings.Join(p.Old, ", ")))
 	}
 	if len(p.OldStores) > 0 {
-		warnings = append(warnings, fmt.Sprintf("not built from the current code: %s; its captured data needs the source's image", strings.Join(p.OldStores, ", ")))
+		warnings = append(warnings, fmt.Sprintf("not built from the current code: %s; the fork uses the source's image for captured data", strings.Join(p.OldStores, ", ")))
 	}
 	return warnings
 }
@@ -745,8 +745,11 @@ func (e *Engine) Rebuild(ctx context.Context, name, service string) (RebuildResu
 	if record.Endpoint != e.endpoint {
 		return RebuildResult{}, refuse("engine_mismatch", "fork %s was created through %s, but Docker now points at %s; switch back before rebuilding", name, record.Endpoint, e.endpoint)
 	}
+	if record.State.Level == "unverified" {
+		return RebuildResult{}, refuse("not_built", "Postgres verification was interrupted for %s; discard the fork and retry", name)
+	}
 	if record.Workspace == nil {
-		return RebuildResult{}, refuse("not_built", "%s is a stack fork, which runs the source's images and has no code of its own to build", name)
+		return RebuildResult{}, refuse("not_built", "%s is a stack fork and has no code of its own to build", name)
 	}
 	if record.ComposeFile == "" {
 		return RebuildResult{}, refuse("not_built", "fork %s has no stack to rebuild: it was discarded, or bort fork stopped before starting it", name)
