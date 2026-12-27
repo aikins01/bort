@@ -1,42 +1,74 @@
 # bort
 
-<p align="center">
-  <strong>move self-hosted apps between platforms without gambling on traffic, secrets, or data.</strong>
-  <br />
-  Coolify → Dokploy, plus stateless Dokploy → Coolify on the same VPS.
-  <br />
-  <a href="#supported-path">Supported path</a>
-  ·
-  <a href="#quick-start">Quick start</a>
-  ·
-  <a href="#safety-model">Safety</a>
-  ·
-  <a href="#documentation">Documentation</a>
-  ·
-  <a href="#roadmap">Roadmap</a>
-</p>
+Bort lets you **try a risky change on a faithful copy of the stack you already run**.
+It forks a running Docker Compose project, copying Postgres, Redis and files
+in named volumes together. You can try a schema change against real
+rows, check the result in your app, then throw the fork away.
 
-## About
+By default, **the copied stack cannot reach the original** over the network or
+connect to the internet. Bort doesn't rotate credentials. The fork can still
+read shared host folders mounted read-only from outside the repository.
+An agent on the host can still reach the original with any credentials it can
+read. Image builds also have network access.
 
-Bort is a guided migration tool for people running their own app platform on a
-VPS. It checks what is actually running, explains what needs attention, prepares
-Dokploy, moves named volumes and Postgres dumps into Bort-owned volumes before
-the target deploys, switches web traffic, and requires an explicit command
-before each destructive step.
+## Make your first fork
 
-Bort organizes the migration by app rather than exposing a wall of Docker
-details. It shows what is ready, provides copy-paste fixes, saves your answers,
-and tells you what to do next. Discovery and planning only preview app changes.
-If Dokploy is not prepared, the `migrate --live` preflight can offer to install
-it before application migration begins. Bort explains the server changes and
-asks first. Creating target apps, transferring persistent state, and moving
-traffic begin only when you explicitly run the live command.
+Use a local development stack on Linux or macOS with Git, Docker Engine 28 or
+later and Docker Compose. Your Docker context must use a local `unix://` socket.
+For this example, choose a Git repository with a running web service that
+publishes just one port for plain HTTP. Use named volumes and avoid writable host
+folders outside the repository. Bort refuses MySQL and password-protected Redis.
 
-## Supported path
+To use the `dev` version, install it with Go 1.26.2 or later:
 
-The current product path is **Coolify → Dokploy on the same Linux VPS**.
-Stateless apps can also move from Dokploy to Coolify on the same VPS; see
-[Preview a Dokploy → Coolify migration](#preview-a-dokploy--coolify-migration) below.
+```sh
+GOBIN="$HOME/.local/bin" go install github.com/aikins01/bort/cmd/bort@dev
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+In the directory where you started the Compose project, check that the services
+are running. Bort pauses the app containers to capture their data. The default
+`--max-freeze` is 10 seconds, but recovery can take longer. `--state live`
+requires a running project. `--max-capture-age 0` avoids reusing older data.
+
+```sh
+docker compose ps
+bort fork --name try-checkout --state live --max-capture-age 0
+```
+
+Look for `state: capture` and open the web service URL Bort prints. Check that
+you can see a record from the original. `bort forks --json` shows the connection
+details for scripts and database clients.
+
+Edit the code in the directory Bort prints next to `worktree:`. This separate
+checkout starts at your last commit, without pending edits to tracked files.
+Compose resolves the configuration again in the worktree, so untracked files
+Bort copies, such as `.env`, can supply different values than the running app uses.
+If Compose builds your service, rebuild it on the fork's existing data.
+Replace `web` with the service name from your Compose file:
+
+```sh
+bort rebuild try-checkout web
+```
+
+Refresh the fork URL to check your change. **Before discarding**, save any edits
+to files Bort copied or Git ignores, such as `.env`. Those edits alone won't
+keep the worktree. Discard deletes the fork's data:
+
+```sh
+bort discard try-checkout
+```
+
+See the [fork guide](docs/forks.md) for capture limits, connection examples
+and cleanup rules.
+
+## Moving apps between Coolify and Dokploy
+
+Bort also guides you through a **Coolify → Dokploy** migration on the same
+Linux VPS. Running `bort` without arguments opens the migration wizard.
+
+**Dokploy → Coolify is for previews only.** It handles only apps without stored
+data and has not been tested on a real server. Do not use `--live` in this direction.
 
 | Capability | Status |
 | --- | --- |
@@ -50,7 +82,7 @@ Stateless apps can also move from Dokploy to Coolify on the same VPS; see
 | Bind-mount transfer for stateful apps | Not implemented; same-host bind mounts that keep their paths need no transfer |
 | Automatic stateful rollback | Not available; manual authority recovery is required |
 | Dokploy → Coolify discovery and dry-run planning | Implemented |
-| Stateless Dokploy → Coolify maintenance-mode migration | Explicit live apply, resume, acceptance and rollback on the same host |
+| Stateless Dokploy → Coolify maintenance-mode migration | Untested on a real server. Do not use `--live`. |
 | Stateful Dokploy → Coolify or cross-server migration | Not implemented |
 
 Bort publishes macOS, Linux, and Windows binaries, but a complete same-VPS move
@@ -84,6 +116,8 @@ the workload-level coverage and limitations.
 
 ### Preview a Dokploy → Coolify migration
 
+Only preview apps without stored data. **Do not use `--live`** for this direction.
+
 Run discovery on the Dokploy host with local Docker access. Provide
 `BORT_DOKPLOY_URL` and `BORT_DOKPLOY_TOKEN` through your environment; the URL must
 use HTTPS or loopback HTTP. The scanner reads the API-visible organization and
@@ -95,14 +129,16 @@ bort scan --source dokploy --output dokploy-manifest.json
 bort plan --manifest dokploy-manifest.json --target coolify
 ```
 
-For a saved import preview, capture private Compose and environment values:
+For a saved import preview, capture private Compose and environment values.
+**Stop after checking the status.** Even if Bort says the import is ready,
+ignore prompts to stop Dokploy or apply the plan with `--live`.
 
 ```sh
 bort migrate --source dokploy --target coolify --run reverse-preview
 bort status --run reverse-preview
 ```
 
-To migrate one stateless app without including stateful neighbors, add
+To preview one stateless app without including stateful neighbors, add
 `--app <app-name-or-source-id>` to `bort migrate --source dokploy --target coolify`.
 A name that matches more than one resource is refused; use its source ID. The
 saved run keeps that selection when refreshing discovery. Switching routes stops
@@ -110,9 +146,7 @@ saved run keeps that selection when refreshing discovery. Switching routes stops
 when no other local Dokploy app is routed, by Dokploy domains or by `traefik`
 labels in its Compose. A Compose that Bort cannot read, such as one stored in a
 Git repository, counts as routed. Native Dokploy applications always count, because
-discovery does not read their domains. Remove or relocate routed resources that a
-stateless import cannot carry, such as native or stateful ones, before moving
-routes.
+discovery does not read their domains.
 
 This command writes a private local inventory and bundle under `.bort`; it does
 not create Coolify resources. To inspect an exported bundle separately, use
@@ -122,7 +156,7 @@ retain raw Compose and dotenv contents. These files can contain secrets; do not
 publish them. Redacted exports omit raw Dokploy Compose rather than attempting
 to find every possible inline secret.
 
-Live reverse migration supports ordinary, local, raw Compose applications with
+Reverse migration requires ordinary, local, raw Compose applications with
 prebuilt images and no mounted storage or databases. Swarm stacks, native Dokploy
 resources, remote servers, incomplete runtime evidence, external networks,
 environment values that start with `$` or name `$SERVICE_` variables and labels
@@ -134,10 +168,7 @@ to reverse runs. The no-argument wizard still starts Coolify → Dokploy.
 The dry run of `bort migrate --source dokploy --target coolify` compares each running source container's environment
 with resolved target Compose, without the invoking shell's variables. Differences
 in values or variable presence refuse the run before source pause. Errors identify
-the service and variable, never their values. After deployment, Bort checks the
-real target containers again; an environment mismatch fails verification and
-automatically rolls back. An interrupted rollback remains resumable with
-`bort rollback --live`.
+the service and variable, never their values.
 
 The plan lists environment exclusions by service and exact variable name:
 - Image defaults are excluded only when the value matches the inspected image's
@@ -151,58 +182,7 @@ The plan lists environment exclusions by service and exact variable name:
   reviewed Compose service names, uppercased with dots and hyphens replaced by
   underscores. Other `COOLIFY_` or `SERVICE_NAME_` variables are not excluded.
 
-For a reviewed stateless run, install Coolify on the same Docker host and select
-its destination using `BORT_COOLIFY_URL`, `BORT_COOLIFY_TOKEN`,
-`BORT_COOLIFY_PROJECT_UUID`, `BORT_COOLIFY_ENVIRONMENT`,
-`BORT_COOLIFY_SERVER_UUID`, and `BORT_COOLIFY_DESTINATION_UUID`. The token needs
-read, write, deploy and `read:sensitive` access. When the selected server is
-Coolify's own host, `BORT_COOLIFY_URL` must reach the local instance through the
-port its `coolify` container publishes (default `http://localhost:8000`); a
-tunnel to Coolify on another host is refused. Both platforms' standard proxies
-must already exist when migrating routes; Bort switches their traffic ownership.
-
-Before live apply, stop external deployment automation and wait for Dokploy
-deployments and scheduled commands to finish. Record its desired replica count,
-then run `docker service scale dokploy=0`. Bort verifies zero replicas and drained
-controller tasks before mutating workloads. Stopping one controller container is
-insufficient: Swarm replaces it. This path currently requires Dokploy v0.30.10
-with image index digest
-`sha256:417cb052bed87c95ab43276888329da261f360c043bb81cd4afd7a2df66c4be7`.
-Pausing the controller affects deployment control for every app on the host.
-
-Run `bort migrate --live --run reverse-preview` after resolving the reported
-review requirements. Bort creates an undeployed Coolify service, records and
-pauses the selected source containers, deploys the target, verifies its local
-runtime, and switches and probes reviewed routes. Repeating the command resumes
-recorded work without creating a second target. Unknown API mutation outcomes
-require manual inspection rather than automatic replay.
-
-Use `bort commit --apply --run reverse-preview` to accept the verified target and
-leave source containers stopped with `restart=no`. Keep Dokploy stopped until
-the migrated definitions are removed before re-enabling its controller.
-Alternatively, `bort rollback --live --run reverse-preview` stops the target,
-resumes only source containers Bort recorded as stopped, and restores source
-traffic. Rollback first checks which proxy holds the routes and refuses if it
-cannot tell. If a source container cannot resume or fails its health check
-while `coolify-proxy` holds the routes, Bort pauses the source again and starts
-the target, so the app keeps serving from Coolify; rerun rollback after fixing
-the source, or accept with `commit --apply` once live apply has succeeded. If
-the routes had not moved yet, the resumed sources keep running and the target
-stays stopped. If a target fails to stop, its stop may still be queued in
-Coolify, so Bort stops there for you to check which side serves. Controller restoration remains the operator's
-responsibility.
-
-This is trusted-operator maintenance, not a complete fence against host jobs,
-remote Docker clients, or previously accepted operations. Keep other deployment
-and proxy automation idle throughout.
-
-If resources share a display name, discovery keeps their distinct source IDs,
-but combined run planning refuses the ambiguous names. Select one resource with
-`bort migrate --source dokploy --target coolify --app <source-id> --run reverse-preview`.
-Imported bundles remain preview-only; live apply requires a run created by local
-source discovery.
-
-## Before you begin
+## Before migrating from Coolify to Dokploy
 
 Use a fresh VM or restorable snapshot while evaluating Bort. Do not test source
 purge on a host containing data you intend to keep.
@@ -256,7 +236,7 @@ make build
 The examples below use an installed `bort`; substitute `./bin/bort` for a local
 build.
 
-## Quick start
+## Start a Coolify → Dokploy migration
 
 On the source VPS, create a dedicated workspace and start Bort:
 
@@ -324,7 +304,7 @@ Bort generates. Named volumes and host source paths are never deleted
 automatically. Read the [cleanup and purge guide](docs/cleanup-and-purge.md)
 before applying cleanup or purge.
 
-## Safety model
+## Migration safety model
 
 Bort's safety model defaults to “look first.”
 
@@ -422,10 +402,10 @@ Bort's safety model defaults to “look first.”
   removal, manual steps, completion, and recovery from a partial failure.
 - [Forks](docs/forks.md): isolated copies of a running compose project for
   agent tasks and experiments.
-- `bort help`: main migration commands.
+- `bort help`: fork and migration commands.
 - `bort help --advanced`: setup, automation, and migration-file commands.
 
-## Current limitations
+## Migration limitations
 
 - Stateful live apply transfers named volumes and Postgres dumps only. A
   stateful app whose plan needs a bind-mount copy is refused; same-host bind
@@ -478,18 +458,6 @@ Bort's safety model defaults to “look first.”
   recorded as details but are not copied, recreated, or revoked.
 - Bort does not automatically delete source Docker images because the target may
   share their layers and tags.
-
-## Roadmap
-
-Near-term work remains focused on making the same-VPS Coolify → Dokploy path
-boring and safe before adding more platforms:
-
-1. add state and volume transfer to the stateless Dokploy → Coolify path;
-2. add cross-server transfers after the same-VPS steps are proven.
-
-Other Docker-, Compose-, and Swarm-based platforms remain possible future
-targets. Bort should only support one when it can clearly say which resources
-are safe to move, which are blocked, and which need manual work.
 
 ## Development
 

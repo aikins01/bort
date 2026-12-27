@@ -90,7 +90,7 @@ func RunWithInput(ctx context.Context, args []string, stdin io.Reader, stdout, s
 
 func printHelp(w io.Writer, advanced bool) error {
 	st := newStyler(w)
-	fmt.Fprintln(w, st.emph("bort")+" "+st.muted("— migrate self-hosted apps between PaaS platforms"))
+	fmt.Fprintln(w, st.emph("bort")+" "+st.muted("— try a risky change on a copy of your running Docker Compose stack"))
 	fmt.Fprintln(w)
 	if advanced {
 		writeAdvancedHelp(w, st)
@@ -101,21 +101,21 @@ func printHelp(w io.Writer, advanced bool) error {
 }
 
 func writePrimaryHelp(w io.Writer, st *styler) {
-	writeHelpSection(w, st, "Usage:", []helpLine{
+	writeHelpSection(w, st, "Forks:", []helpLine{
+		{verb: "bort fork [path] --name <name>", desc: "copy a local Compose project; --state live requires a running stack"},
+		{verb: "bort forks", desc: "list forks and URLs; add --json for connection details"},
+		{verb: "bort rebuild <name> <service>", desc: "rebuild from the fork's worktree and keep its data"},
+		{verb: "bort discard <name>", desc: "remove a fork; save edits to copied or ignored files first"},
+		{verb: "bort captures [prune [--orphans]]", desc: "list captures, or remove recorded ones no fork uses; --orphans lists unrecorded ones"},
+	})
+	writeHelpSection(w, st, "Migrations:", []helpLine{
 		{verb: bortCommand(""), desc: "start or resume the current migration"},
-		{verb: bortCommand("migrate --live"), desc: "apply the selected planned run to its target"},
+		{verb: bortCommand("migrate --live"), desc: "apply the selected plan; do not use for Dokploy to Coolify (untested)"},
 		{verb: bortCommand("rollback"), desc: "inspect the stored rollback plan"},
 		{verb: bortCommand("rollback --live"), desc: "return stateless traffic to the source when safe"},
 		{verb: bortCommand("commit --apply"), desc: "accept the target when no source orchestrator can recreate it"},
 		{verb: bortCommand("cleanup"), desc: "audit leftovers; --apply removes safe metadata only"},
 		{verb: bortCommand("cleanup purge"), desc: "purge eligible source leftovers with confirmation"},
-	})
-	writeHelpSection(w, st, "Forks:", []helpLine{
-		{verb: "bort fork [path] --name <name>", desc: "fork a running compose project into an isolated copy"},
-		{verb: "bort forks", desc: "list forks with their URLs and connection details"},
-		{verb: "bort rebuild <name> <service>", desc: "build a service of a fork again from its worktree and restart it on the same data"},
-		{verb: "bort discard <name>", desc: "remove a fork, keeping unpushed work"},
-		{verb: "bort captures [prune [--orphans]]", desc: "list captures, or remove recorded ones no fork uses; --orphans lists unrecorded ones"},
 	})
 	writeHelpSection(w, st, "Other:", []helpLine{
 		{verb: "bort help --advanced", desc: "show setup, automation, and artifact commands"},
