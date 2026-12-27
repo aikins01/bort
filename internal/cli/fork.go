@@ -122,7 +122,7 @@ func runFork(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: bort fork [path] --name <name> [--state auto|live|empty|capture:<id>] [--json]")
-		fmt.Fprintln(stderr, "Fork the compose project for path (default .) into an isolated copy. In a git repository the fork gets its own worktree.")
+		fmt.Fprintln(stderr, "Fork the compose project for path (default .) into an isolated copy. From a main checkout, create a worktree. From a linked worktree, reuse it and look for data in the main checkout. Pass --state empty to start there without data.")
 		fs.PrintDefaults()
 	}
 	var flags forkFlags
@@ -250,7 +250,7 @@ func runDiscard(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	fs.SetOutput(stderr)
 	var flags forkFlags
 	flags.register(fs)
-	force := fs.Bool("force-worktree", false, "delete the worktree and branch even if they hold uncommitted or unpushed work")
+	force := fs.Bool("force-worktree", false, "delete a Bort-created worktree and branch even if they hold uncommitted or unpushed work")
 	positional, err := parseInterleaved(fs, args)
 	if err != nil {
 		return err
@@ -269,7 +269,9 @@ func runDiscard(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	return finishFork(stdout, flags, result, err, func(w io.Writer) {
 		st := newStyler(w)
 		fmt.Fprintf(w, "%s removed the stack of %s\n", st.glyph("✓", sevGood), st.emph(result.Name))
-		if result.WorktreeKept {
+		if result.ExistingWorktree {
+			fmt.Fprintf(w, "  kept existing worktree %s\n", result.Worktree)
+		} else if result.WorktreeKept {
 			fmt.Fprintf(w, "  %s kept worktree %s and branch %s: %s (pass --force-worktree to delete them)\n", st.glyph("!", sevWarn), result.Worktree, result.Branch, result.Reason)
 		}
 		if result.CaptureRemoved != "" {

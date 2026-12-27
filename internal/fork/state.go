@@ -16,7 +16,9 @@ import (
 )
 
 const (
-	forkAPIVersion    = "bort.fork/v1alpha1"
+	forkAPIVersion = "bort.fork/v1alpha1"
+	// Older discard commands assume ownership of every recorded worktree.
+	linkedForkVersion = "bort.fork/v1alpha2"
 	captureAPIVersion = "bort.capture/v1alpha1"
 	freezeAPIVersion  = "bort.freeze/v1alpha1"
 )
@@ -133,6 +135,7 @@ type StateInfo struct {
 }
 
 type WorkspaceRecord struct {
+	Existing    bool     `json:"existing,omitempty"`
 	Repo        string   `json:"repo"`
 	Path        string   `json:"path"`
 	Branch      string   `json:"branch"`
@@ -158,6 +161,9 @@ type CaptureRecord struct {
 	APIVersion    string          `json:"apiVersion"`
 	ID            string          `json:"id"`
 	SourceProject string          `json:"sourceProject"`
+	SourceDir     string          `json:"sourceDir,omitempty"`
+	ConfigFiles   []string        `json:"configFiles,omitempty"`
+	EnvFiles      []string        `json:"envFiles,omitempty"`
 	Status        string          `json:"status"`
 	Implicit      bool            `json:"implicit"`
 	CreatedAt     time.Time       `json:"createdAt"`
@@ -187,12 +193,15 @@ type CaptureVolume struct {
 // CaptureStore is one data store captured logically and prepared into a
 // ready-to-start volume.
 type CaptureStore struct {
-	Service string `json:"service"`
-	Kind    string `json:"kind"`
-	ImageID string `json:"imageId"`
-	Target  string `json:"target"`
-	PGData  string `json:"pgData,omitempty"`
-	Capture string `json:"capture"`
+	Service   string `json:"service"`
+	Kind      string `json:"kind"`
+	ImageID   string `json:"imageId"`
+	Target    string `json:"target"`
+	PGData    string `json:"pgData,omitempty"`
+	RedisDir  string `json:"redisDir,omitempty"`
+	RedisFile string `json:"redisFile,omitempty"`
+	RedisAOF  bool   `json:"redisAOF,omitempty"`
+	Capture   string `json:"capture"`
 	// Dump is the Redis save, or the Postgres server's roles.
 	Dump string `json:"dump,omitempty"`
 	// Databases holds every database of a Postgres server.
@@ -283,8 +292,11 @@ func (e *Engine) readFork(name string) (ForkRecord, bool, error) {
 		}
 		return ForkRecord{}, false, err
 	}
-	if record.APIVersion != forkAPIVersion {
+	if record.APIVersion != forkAPIVersion && record.APIVersion != linkedForkVersion {
 		return ForkRecord{}, false, fmt.Errorf("fork record %s has unsupported apiVersion %q", e.forkRecordPath(name), record.APIVersion)
+	}
+	if record.APIVersion == linkedForkVersion && (record.Workspace == nil || !record.Workspace.Existing) {
+		return ForkRecord{}, false, fmt.Errorf("linked fork %s lacks its existing worktree record", name)
 	}
 	return record, true, nil
 }

@@ -297,9 +297,9 @@ func (s *stack) sql(database, script string) {
 	}
 }
 
-func (s *stack) forkError(name string) Error {
+func (s *stack) forkError(name string, extra ...string) Error {
 	s.t.Helper()
-	out, err := s.run(nil, "fork", ".", "--name", name, "--json")
+	out, err := s.run(nil, append([]string{"fork", ".", "--name", name, "--json"}, extra...)...)
 	var reply struct{ Error Error }
 	if json.Unmarshal(out, &reply) != nil || err == nil {
 		s.t.Fatalf("fork %s = %v %s, want a refusal", name, err, out)
@@ -383,25 +383,54 @@ volumes: {data: {}}
 	runGit(t, s.repo, "init", "-q", "-b", "main")
 	runGit(t, s.repo, "add", ".")
 	runGit(t, s.repo, "commit", "-qm", "app")
-	ws := fork("workspace", "--state", state, "--max-capture-age", "0", "--image", "db="+newer)
-	check(ws)
-	db := container(t, ws.Project, "db")
-	dockerOut(t, "exec", db, "psql", "-U", "app", "-d", "shop", "-c", "INSERT INTO items VALUES (99)")
-	if err := os.WriteFile(filepath.Join(ws.Workspace.Path, "version"), []byte("two"), 0o644); err != nil {
-		t.Fatal(err)
+	checkRebuild := func(from *stack, ws View) {
+		t.Helper()
+		check(ws)
+		db := container(t, ws.Project, "db")
+		dockerOut(t, "exec", db, "psql", "-U", "app", "-d", "shop", "-c", "INSERT INTO items VALUES (99)")
+		if err := os.WriteFile(filepath.Join(ws.Workspace.Path, "version"), []byte("two"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := from.run(os.Stderr, "rebuild", ws.Name, "app"); err != nil {
+			t.Fatalf("rebuild: %v %s", err, out)
+		}
+		if dockerOut(t, "exec", container(t, ws.Project, "app"), "cat", "/version") != "two" || dockerOut(t, "exec", db, "psql", "-U", "app", "-d", "shop", "-Atc", "SELECT max(i) FROM items") != "99" {
+			t.Fatal("rebuild did not keep the upgraded fork's data and run the new code")
+		}
 	}
-	if out, err := s.run(os.Stderr, "rebuild", ws.Name, "app"); err != nil {
-		t.Fatalf("rebuild: %v %s", err, out)
+	checkRebuild(s, fork("workspace", "--state", state, "--max-capture-age", "0", "--image", "db="+newer))
+	linked := *s
+	linked.repo = filepath.Join(root, "linked")
+	runGit(t, s.repo, "worktree", "add", "-b", "task", linked.repo)
+	name := s.project + "linked"
+	t.Cleanup(func() { linked.run(nil, "discard", name, "--force-worktree") })
+	ws := linked.fork(name, "--state", state, "--image", "db="+newer)
+	if ws.Workspace == nil || ws.Workspace.Path != realPath(linked.repo) || !ws.Workspace.DiscardKeepsWorktree {
+		t.Fatalf("expected linked worktree, got %+v", ws.Workspace)
 	}
-	if dockerOut(t, "exec", container(t, ws.Project, "app"), "cat", "/version") != "two" || dockerOut(t, "exec", db, "psql", "-U", "app", "-d", "shop", "-Atc", "SELECT max(i) FROM items") != "99" {
-		t.Fatal("rebuild did not keep the upgraded fork's data and run the new code")
-	}
+	checkRebuild(&linked, ws)
 	// A fresh 18 server has none of the 17 capture's data. Even without
 	// --image, the new server cannot start on the capture's physical files.
 	s.compose("down", "-v", "-t", "1")
 	start(newer, "/var/lib/postgresql")
 	runGit(t, s.repo, "commit", "-qam", "upgrade")
 	check(fork("reuse", "--state", state))
+	const dataDir = "/var/lib/postgresql/linked"
+	config := filepath.Join(linked.repo, "compose.yaml")
+	data, err := os.ReadFile(filepath.Join(s.repo, "compose.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, []byte(strings.Replace(string(data), "environment: {", "environment: {PGDATA: "+dataDir+", ", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	moved := s.project + "moved"
+	t.Cleanup(func() { linked.run(nil, "discard", moved, "--force-worktree") })
+	restored := linked.fork(moved, "--state", state)
+	check(restored)
+	if got := dockerOut(t, "exec", container(t, restored.Project, "db"), "psql", "-U", "app", "-d", "shop", "-Atc", "SHOW data_directory"); got != dataDir {
+		t.Fatalf("restored data directory = %q", got)
+	}
 	dumps, err := filepath.Glob(filepath.Join(s.state, "engine-*", "captures", first.State.CaptureID, "*.dump"))
 	if err != nil || len(dumps) == 0 {
 		t.Fatalf("missing database dumps: %v", err)
@@ -420,6 +449,195 @@ volumes: {data: {}}
 	}
 	if left := dockerOut(t, "volume", "ls", "-q", "--filter", "label=bort.fork="+failed); left != "" {
 		t.Errorf("failed restore left volumes %s", left)
+	}
+	s.compose("down", "-v", "-t", "1")
+	if err := os.WriteFile(config, []byte(`services:
+  db:
+    image: postgres:18.6-alpine
+    environment: {POSTGRES_PASSWORD: secret}
+  app:
+    image: alpine:3
+    environment: {POSTGRES_PASSWORD: secret}
+  old:
+    image: postgres:18.6-alpine
+    command: [sleep, infinity]
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	empty := s.project + "empty"
+	t.Cleanup(func() { linked.run(nil, "discard", empty, "--force-worktree") })
+	id := dockerOut(t, "image", "inspect", "-f", "{{.Id}}", newer)
+	view := linked.fork(empty, "--state", "empty", "--image", "db="+id, "--image", "app="+newer, "--image", "old=alpine:3")
+	if len(view.Services) != 2 || view.Services[0].Name != "app" || view.Services[1].Name != "db" {
+		t.Fatalf("replacement routes: %+v", view.Services)
+	}
+	for _, service := range view.Services {
+		if service.Kind != kindPostgres || service.Connect.Port == 0 {
+			t.Fatalf("missing Postgres endpoint: %+v", service)
+		}
+	}
+}
+
+func TestIntegrationExistingWorktree(t *testing.T) {
+	if os.Getenv("BORT_DOCKER_TESTS") != "1" {
+		t.Skip("set BORT_DOCKER_TESTS=1 to run fork tests against real Docker")
+	}
+	t.Setenv("SELECTED", "")
+	if err := os.Unsetenv("SELECTED"); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	name := fmt.Sprintf("wt%d", time.Now().UnixNano())
+	s := stack{t: t, repo: newRepo(t), project: name, state: filepath.Join(root, "state"), bort: filepath.Join(root, "bort")}
+	if out, err := exec.Command("go", "build", "-o", s.bort, "../../cmd/bort").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, out)
+	}
+	write := func(dir, path, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(s.repo, "compose.yaml", `services:
+  cache:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, "yes"]
+    volumes: [data:/data]
+  worker:
+    image: alpine:3
+    command: [sleep, infinity]
+volumes:
+  data:
+`)
+	write(s.repo, ".gitignore", "service.env\ndev.env\n.env\n")
+	write(s.repo, "extra.yaml", "services:\n  worker:\n    environment:\n      SELECTED: ${SELECTED:?missing dev.env}\n")
+	write(s.repo, "dev.env", "SELECTED=dev\n")
+	runGit(t, s.repo, "add", "extra.yaml")
+	runGit(t, s.repo, "commit", "-qam", "stack")
+	linked := s
+	linked.repo = filepath.Join(root, "linked")
+	runGit(t, s.repo, "worktree", "add", "-b", "task", linked.repo)
+	if got := linked.forkError(name); got.Code != "no_running_stack" {
+		t.Fatalf("without a stack: %+v", got)
+	}
+	t.Cleanup(func() {
+		for _, fork := range []string{name, name + "b"} {
+			_, _ = linked.run(nil, "discard", fork, "--force-worktree")
+		}
+		s.compose("down", "-v", "-t", "1")
+	})
+	s.compose("-f", "compose.yaml", "-f", "extra.yaml", "--env-file", "dev.env", "up", "-d", "--wait")
+	redis := func(project string, args ...string) string {
+		t.Helper()
+		id := container(t, project, "cache")
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			if out, err := exec.Command("docker", "exec", id, "redis-cli", "ping").Output(); err == nil && strings.TrimSpace(string(out)) == "PONG" {
+				return dockerOut(t, append([]string{"exec", id, "redis-cli"}, args...)...)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("Redis in %s did not become ready", project)
+		return ""
+	}
+	if got := redis(name, "set", "marker", name); got != "OK" {
+		t.Fatal(got)
+	}
+	write(linked.repo, "compose.yaml", `services:
+  cache:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, "yes"]
+    volumes: [data:/data]
+  worker:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM alpine:3
+        COPY version /version
+    env_file: service.env
+    command: [sleep, infinity]
+volumes:
+  data:
+`)
+	write(linked.repo, "version", "one")
+	if got := linked.forkError(name); !strings.Contains(got.Message, "service.env") {
+		t.Fatalf("missing service config: %+v", got)
+	}
+	write(s.repo, "service.env", "FROM_MAIN=yes\n")
+	view := linked.fork(name)
+	if view.Workspace == nil || view.Workspace.Path != realPath(linked.repo) || view.Workspace.Branch != "task" || !view.Workspace.DiscardKeepsWorktree || view.State.Source != "capture" {
+		t.Fatalf("fork = %+v", view)
+	}
+	check := func(fork, version string) {
+		t.Helper()
+		worker := container(t, forkProject(fork), "worker")
+		if got := dockerOut(t, "exec", worker, "sh", "-c", `echo "$SELECTED:$FROM_MAIN:$(cat /version)"`); got != "dev:yes:"+version {
+			t.Fatalf("worker: %q", got)
+		}
+		if got := redis(forkProject(fork), "get", "marker"); got != name {
+			t.Fatalf("missing source key: %q", got)
+		}
+	}
+	check(name, "one")
+	write(linked.repo, "version", "two")
+	if out, err := linked.run(os.Stderr, "rebuild", name, "worker"); err != nil {
+		t.Fatalf("rebuild: %v %s", err, out)
+	}
+	check(name, "two")
+	s.compose("down", "-v", "-t", "1")
+	if err := os.Remove(filepath.Join(linked.repo, "dev.env")); err != nil {
+		t.Fatal(err)
+	}
+	definition, err := os.ReadFile(filepath.Join(linked.repo, "compose.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mount := range []string{"tmpfs: [/data]", "tmpfs: [/data/appendonlydir]", "configs: [{source: sample, target: /data/dump.rdb}]", "secrets: [{source: sample, target: /data/dump.rdb}]"} {
+		config := strings.Replace(string(definition), "volumes: [data:/data]", mount, 1)
+		write(linked.repo, "compose.yaml", config+"configs:\n  sample: {file: version}\nsecrets:\n  sample: {file: version}\n")
+		if got := linked.forkError(name+"b", "--state", "capture:"+view.State.CaptureID); got.Code != "overlapping_mount" {
+			t.Fatalf("%s: %+v", mount, got)
+		}
+	}
+	for _, option := range []string{"--dbfilename, other.rdb", "--appenddirname, other-aof"} {
+		write(linked.repo, "compose.yaml", strings.Replace(string(definition), "redis-server,", "redis-server, "+option+",", 1))
+		if got := linked.forkError(name+"b", "--state", "capture:"+view.State.CaptureID); got.Code != "redis_config_changed" {
+			t.Fatalf("changed Redis %s: %+v", option, got)
+		}
+	}
+	write(linked.repo, "compose.yaml", string(definition))
+	if other := linked.fork(name+"b", "--max-capture-age", "1h"); other.State.CaptureID != view.State.CaptureID {
+		t.Fatalf("did not reuse capture: %+v", other.State)
+	}
+	check(name+"b", "two")
+	for _, args := range [][]string{{"discard", name}, {"discard", name + "b", "--force-worktree"}} {
+		if out, err := linked.run(os.Stderr, args...); err != nil || !strings.Contains(string(out), "kept existing worktree") {
+			t.Fatalf("discard: %v %s", err, out)
+		}
+		if branch := runGit(t, linked.repo, "branch", "--show-current"); branch != "task" {
+			t.Fatalf("branch: %s", branch)
+		}
+		if got, err := os.ReadFile(filepath.Join(linked.repo, "compose.yaml")); err != nil || string(got) != string(definition) {
+			t.Fatalf("discard changed local edits: %s, %v", got, err)
+		}
+	}
+	write(linked.repo, "compose.yaml", strings.Replace(string(definition), "data:/data", "./redis-data:/data", 1))
+	if got := linked.forkError(name, "--state", "empty"); got.Code != "writable_bind" {
+		t.Fatalf("empty store with writable bind: %+v", got)
+	}
+	write(linked.repo, "compose.yaml", "services:\n  cache:\n    image: alpine:3\n    volumes: [./storage:/data]\n")
+	if got := linked.forkError(name, "--state", "empty", "--image", "cache=redis:7-alpine"); got.Code != "writable_bind" {
+		t.Fatalf("replacement store with writable bind: %+v", got)
+	}
+	runGit(t, linked.repo, "checkout", "--detach", "--force")
+	if err := os.Remove(filepath.Join(linked.repo, "version")); err != nil {
+		t.Fatal(err)
+	}
+	if got := linked.forkError(name); got.Code != "no_running_stack" {
+		t.Fatalf("after discard: %+v", got)
+	}
+	if view := linked.fork(name, "--state", "empty"); view.State.Source != "empty" || view.Workspace.Branch != "HEAD" || view.Workspace.Dirty || !view.Workspace.DiscardKeepsWorktree {
+		t.Fatalf("explicit empty: %+v", view.State)
 	}
 }
 

@@ -14,6 +14,45 @@ import (
 
 var update = flag.Bool("update", false, "rewrite golden files")
 
+func TestLinkedWorkspaceMounts(t *testing.T) {
+	root := t.TempDir()
+	plan := rewritePlan{WorkspaceRoot: root, ExistingWorktree: true}
+	for _, target := range []string{root, t.TempDir()} {
+		path := filepath.Join(root, "link")
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+		mount := map[string]any{"type": "bind", "source": path, "target": "/app", "bind": map[string]any{"create_host_path": true}}
+		out, err := rewriteMounts("web", []any{mount}, plan)
+		if target == root {
+			if err != nil || len(out) != 1 || out[0].(map[string]any)["bind"].(map[string]any)["create_host_path"] != false {
+				t.Fatalf("local bind: %v %v", mount, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "writable") {
+			t.Fatalf("outside bind: %v", err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestReplacementStoreRoutes(t *testing.T) {
+	config := parseRendered(t, `{"services":{"app":{"image":"alpine:3"},"metrics":{"image":"alpine:3"}}}`)
+	images := map[string]string{"app": "postgres:17-alpine", "metrics": "prometheuscommunity/postgres-exporter:latest"}
+	services := sortedKeys(images)
+	routes := planRoutes(config, services, renderedKinds(config, services, images))
+	if len(routes) != 1 || routes[0].Name != "app" || routes[0].Port != 5432 {
+		t.Fatalf("replacement routes: %+v", routes)
+	}
+	config = parseRendered(t, `{"services":{"metrics":{"image":"prometheuscommunity/postgres-exporter:latest"},"cache":{"image":"oliver006/redis_exporter:v1","ports":[{"target":9121}]}}}`)
+	services = []string{"cache", "metrics"}
+	routes = planRoutes(config, services, renderedKinds(config, services, nil))
+	if len(routes) != 1 || routes[0].Name != "cache" || routes[0].Port != 9121 {
+		t.Fatalf("exporter routes: %+v", routes)
+	}
+}
+
 func loadRendered(t *testing.T, name string) renderedCompose {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("testdata", "rewrite", name))

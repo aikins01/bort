@@ -196,7 +196,25 @@ type forkBuild struct {
 func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bool) (View, error) {
 	e := b.e
 	name := b.opts.Name
-	repo := repoRoot(ctx, b.path)
+	repo, current, err := checkoutRoots(ctx, b.path)
+	if err != nil {
+		return View{}, err
+	}
+	existing := current != repo
+	if existing {
+		parent := filepath.Dir(current)
+		// Another engine or state directory may own this checkout, even
+		// before its first fork record is written.
+		managed := filepath.Base(current) == "worktree" && filepath.Base(filepath.Dir(parent)) == "forks" && strings.HasPrefix(filepath.Base(filepath.Dir(filepath.Dir(parent))), "engine-")
+		if managed || isWithin(current, realPath(e.forkDir(""))) {
+			return View{}, refuse("managed_worktree", "another fork can remove %s; run from the main checkout or a separate Git worktree", current)
+		}
+		rel, err := filepath.Rel(current, b.path)
+		if err != nil {
+			return View{}, err
+		}
+		b.path = filepath.Join(repo, rel)
+	}
 	kind := KindStack
 	if repo != "" {
 		kind = KindWorkspace
@@ -237,6 +255,7 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		}
 	}
 	state := StateInfo{}
+	var candidates []CaptureRecord
 	switch {
 	case pinnedCapture:
 		capture, lock, err := e.lockReadyCapture(captureRef)
@@ -251,13 +270,57 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		state = StateInfo{Source: "capture", Level: "aligned"}
 	case b.opts.State == StateLive:
 		return View{}, refuse("no_running_stack", "--state live needs a running compose project for %s", b.path)
+	case existing:
+		// A project started with -p need not be named after either checkout.
+		captures, err := e.listCaptures()
+		if err != nil {
+			return View{}, err
+		}
+		for _, c := range captures {
+			if c.Status != captureReady || e.now().Sub(c.FrozenAt) > maxAge {
+				continue
+			}
+			match, err := inCheckout(c.SourceDir, repo)
+			if err != nil {
+				return View{}, err
+			}
+			if !match {
+				continue
+			}
+			if len(candidates) > 0 {
+				first := candidates[0]
+				if first.SourceProject != c.SourceProject || first.SourceDir != c.SourceDir || !slices.Equal(first.ConfigFiles, c.ConfigFiles) || !slices.Equal(first.EnvFiles, c.EnvFiles) {
+					return View{}, refuse("ambiguous_project", "different Compose inputs: %s (%s in %s, files %v, env %v) and %s (%s in %s, files %v, env %v); choose with --state capture:<id>", first.ID, first.SourceProject, first.SourceDir, first.ConfigFiles, first.EnvFiles, c.ID, c.SourceProject, c.SourceDir, c.ConfigFiles, c.EnvFiles)
+				}
+			}
+			candidates = append(candidates, c)
+		}
+		if len(candidates) == 0 {
+			return View{}, refuse("no_running_stack", "no running compose project or usable capture within %s for %s; start the main checkout's stack or pass --state empty", maxAge, repo)
+		}
+		state = StateInfo{Source: "capture", Level: "aligned"}
 	}
 
 	// Code and definition.
 	workingDir, configFiles, envFiles := b.path, []string(nil), []string(nil)
 	sourceName := ""
 	if src != nil {
-		workingDir, configFiles, envFiles, sourceName = src.WorkingDir, src.ConfigFiles, src.EnvFiles, src.Name
+		workingDir, configFiles, envFiles, sourceName = src.WorkingDir, slices.Clone(src.ConfigFiles), slices.Clone(src.EnvFiles), src.Name
+	} else if existing {
+		definition := b.capture
+		if len(candidates) > 0 {
+			definition = &candidates[0]
+		}
+		if definition != nil {
+			match, err := inCheckout(definition.SourceDir, repo)
+			if err != nil {
+				return View{}, err
+			}
+			if match {
+				workingDir, sourceName = definition.SourceDir, definition.SourceProject
+				configFiles, envFiles = slices.Clone(definition.ConfigFiles), slices.Clone(definition.EnvFiles)
+			}
+		}
 	}
 	if len(envFiles) == 0 {
 		// Compose's own default, made absolute because the build runs in
@@ -270,19 +333,34 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 	}
 	workspaceRoot := ""
 	if kind == KindWorkspace {
-		wt := filepath.Join(e.forkDir(name), "worktree")
-		e.phase("workspace", "creating worktree on branch "+forkBranch(name))
-		base, err := addWorktree(ctx, repo, wt, name)
+		wt, branch := current, forkBranch(name)
+		var base string
+		if existing {
+			b.record.APIVersion = linkedForkVersion
+			e.phase("workspace", "using existing worktree "+wt)
+			branch, err = git(ctx, wt, "rev-parse", "--abbrev-ref", "HEAD")
+			if err != nil {
+				return View{}, err
+			}
+			base, err = git(ctx, wt, "rev-parse", "HEAD")
+		} else {
+			wt = filepath.Join(e.forkDir(name), "worktree")
+			e.phase("workspace", "creating worktree on branch "+branch)
+			base, err = addWorktree(ctx, repo, wt, name)
+		}
 		if err != nil {
 			return View{}, err
 		}
-		b.record.Workspace = &WorkspaceRecord{Repo: repo, Path: wt, Branch: forkBranch(name), BaseCommit: base}
+		b.record.Workspace = &WorkspaceRecord{Repo: repo, Path: wt, Branch: branch, BaseCommit: base, Existing: existing}
 		// Record the worktree at once, so discard can find it even if this
 		// command is killed before the fork starts.
 		if err := writeJSONAtomic(e.forkRecordPath(name), b.record); err != nil {
 			return View{}, err
 		}
 		toWorktree := func(path string) string {
+			if existing {
+				return b.record.Workspace.linkedPath(ctx, path)
+			}
 			if real := realPath(path); real == repo || isWithin(real, repo) {
 				rel, _ := filepath.Rel(repo, real)
 				return filepath.Join(wt, rel)
@@ -291,6 +369,10 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		}
 		var copyCandidates []string
 		for _, file := range append([]string{filepath.Join(workingDir, ".env")}, envFiles...) {
+			if existing && isWithin(file, wt) {
+				rel, _ := filepath.Rel(wt, file)
+				file = filepath.Join(repo, rel)
+			}
 			// Compose skips a .env that is a directory, such as a Python
 			// environment.
 			if info, err := os.Stat(file); err != nil || info.IsDir() {
@@ -300,7 +382,7 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 			// link without its target.
 			copyCandidates = append(copyCandidates, file, realPath(file))
 		}
-		if src != nil {
+		if src != nil && !existing {
 			for _, service := range src.Services {
 				for _, mount := range service.Mounts {
 					// A store's data directory is replaced by its captured
@@ -312,7 +394,7 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 				}
 			}
 		}
-		copied, err := copyIgnored(ctx, repo, wt, copyCandidates)
+		copied, err := b.record.Workspace.copyIgnored(ctx, copyCandidates)
 		b.record.Workspace.CopiedPaths = copied
 		if err != nil {
 			return View{}, err
@@ -340,6 +422,31 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 			sourceName, _ = original["name"].(string)
 		}
 	}
+	if existing {
+		// A normal render resolves env_file into values and loses the paths.
+		// If Compose lacks this option, the normal render names missing files.
+		definition, _ := e.renderCompose(ctx, sourceName, workingDir, configFiles, envFiles, true, "--no-env-resolution")
+		services, _ := definition["services"].(map[string]any)
+		var paths []string
+		for _, name := range sortedKeys(services) {
+			service, _ := services[name].(map[string]any)
+			files, _ := service["env_file"].([]any)
+			for _, entry := range files {
+				file, _ := entry.(map[string]any)
+				path, _ := file["path"].(string)
+				path = unescapeCompose(path)
+				if isWithin(path, current) {
+					rel, _ := filepath.Rel(current, path)
+					paths = append(paths, filepath.Join(repo, rel))
+				}
+			}
+		}
+		copied, err := b.record.Workspace.copyIgnored(ctx, paths)
+		if err != nil {
+			return View{}, err
+		}
+		b.record.Workspace.CopiedPaths = append(b.record.Workspace.CopiedPaths, copied...)
+	}
 	// A build can start from the image of a service behind a profile.
 	rendered, err := e.renderCompose(ctx, sourceName, workingDir, configFiles, envFiles, kind == KindWorkspace)
 	if err != nil && kind == KindWorkspace {
@@ -363,7 +470,7 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 	if state.Source == "" {
 		// auto with no running stack: reuse a young ready capture, or start
 		// empty and say why.
-		capture := e.youngestCapture(sourceName, maxAge, time.Time{})
+		capture := e.youngestCapture(sourceName, "", maxAge, time.Time{})
 		var lock *fileLock
 		if capture != nil && b.opts.State == StateAuto {
 			capture, lock, err = e.lockReadyCapture(capture.ID)
@@ -395,7 +502,14 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		}
 	} else {
 		services = defaultServices(rendered)
-		kinds = renderedKinds(rendered, services)
+		kinds = renderedKinds(rendered, services, nil)
+	}
+	if len(candidates) > 0 {
+		b.capture, b.captureLock, err = e.lockCompatibleCapture(candidates, rendered, services, kinds)
+		if err != nil {
+			return View{}, err
+		}
+		state.CaptureID = b.capture.ID
 	}
 	storeMounts := map[string]storeMount{}
 	if state.Source == "capture" {
@@ -417,6 +531,12 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 				return View{}, refuse("capture_incomplete", "capture %s has no data for %s; take a new capture with --state live", b.capture.ID, svc)
 			}
 			target, pgdata := store.Target, store.PGData
+			if existing && captured && target == "" {
+				return View{}, refuse("incompatible_capture", "capture %s lacks a matching %s store for %s; select another capture or pass --state empty", b.capture.ID, kinds[svc], svc)
+			}
+			if existing && b.capture != nil && kinds[svc] == kindRedis && stores[svc].RedisDir == "" {
+				return View{}, refuse("incompatible_capture", "capture %s predates Redis settings for %s; take a new capture from the main checkout", b.capture.ID, svc)
+			}
 			if src != nil {
 				target = src.Services[svc].DataTarget
 				pgdata = firstText(src.Services[svc].Env["PGDATA"], target)
@@ -434,6 +554,7 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 			storeMounts[svc] = storeMount{Target: target, Volume: "bort-store-" + svc, PGData: pgdata}
 		}
 	}
+	replacements := renderedKinds(rendered, sortedKeys(b.opts.Images), b.opts.Images)
 	for _, svc := range sortedKeys(b.opts.Images) {
 		if _, ok := slices.BinarySearch(services, svc); !ok {
 			return View{}, refuse("unknown_service", "--image names %s, which is not in this fork; choose one of %s", svc, strings.Join(services, ", "))
@@ -444,10 +565,82 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 			return View{}, refuse("no_image", "cannot use %s for %s; pull or build the image locally first: %v", ref, svc, err)
 		}
 		id := strings.TrimSpace(string(out))
+		// An ID or local alias can name the same image without identifying its engine.
+		if existing && state.Source == "empty" && replacements[svc] == "" && (kinds[svc] == kindPostgres || kinds[svc] == kindRedis) {
+			original := images[svc]
+			if original == "" {
+				if out, err := e.docker.Output(ctx, "image", "inspect", "--format", "{{.Id}}", "--", serviceImage(rendered, svc)); err == nil {
+					original = strings.TrimSpace(string(out))
+				}
+			}
+			if id == original {
+				replacements[svc] = kinds[svc]
+			}
+		}
 		if kinds[svc] == kindRedis && state.Source == "capture" && b.capture == nil && id != images[svc] {
 			return View{}, refuse("store_mismatch", "Bort cannot verify Redis data on a different image; omit --image for %s", svc)
 		}
 		images[svc] = id
+	}
+	if existing {
+		defs, _ := rendered["services"].(map[string]any)
+		defined := renderedKinds(rendered, services, nil)
+		var paths []string
+		for _, svc := range services {
+			def, _ := defs[svc].(map[string]any)
+			isStore := kinds[svc] == kindRedis || kinds[svc] == kindPostgres || defined[svc] != "" || replacements[svc] != ""
+			if isStore && def["volumes_from"] != nil {
+				return View{}, refuse("volumes_from", "%s inherits mounts that can hide its data; declare the store's mounts directly", svc)
+			}
+			if store, ok := storeMounts[svc]; ok {
+				for _, kind := range []string{"configs", "secrets"} {
+					files, _ := def[kind].([]any)
+					for _, entry := range files {
+						file, _ := entry.(map[string]any)
+						target, _ := file["target"].(string)
+						if target == "" {
+							target, _ = file["source"].(string)
+						}
+						if kind == "secrets" && !filepath.IsAbs(target) {
+							target = filepath.Join("/run/secrets", target)
+						}
+						target = filepath.Join("/", target)
+						if target == store.Target || isWithin(target, store.Target) {
+							return View{}, refuse("overlapping_mount", "%s mounts %s at %s over captured data; remove that mount", svc, kind, target)
+						}
+					}
+				}
+				tmpfs, _ := def["tmpfs"].([]any)
+				for _, entry := range tmpfs {
+					target, _, _ := strings.Cut(fmt.Sprint(entry), ":")
+					if filepath.Clean(target) == store.Target || isWithin(target, store.Target) {
+						return View{}, refuse("overlapping_mount", "%s mounts tmpfs at %s over captured data; remove that mount", svc, target)
+					}
+				}
+			}
+			mounts, _ := def["volumes"].([]any)
+			for _, entry := range mounts {
+				mount, _ := entry.(map[string]any)
+				target, _ := mount["target"].(string)
+				if store, ok := storeMounts[svc]; ok && isWithin(target, store.Target) {
+					return View{}, refuse("overlapping_mount", "%s mounts %s inside its captured data at %s; remove the nested mount", svc, target, store.Target)
+				}
+				path, _ := mount["source"].(string)
+				path = unescapeCompose(path)
+				if mount["type"] == "bind" && state.Source == "empty" && isStore && mount["read_only"] != true {
+					return View{}, refuse("writable_bind", "%s mounts %s writable; use a named volume for an empty store", svc, path)
+				}
+				if mount["type"] == "bind" && mount["target"] != storeMounts[svc].Target && isWithin(path, current) {
+					rel, _ := filepath.Rel(current, path)
+					paths = append(paths, filepath.Join(repo, rel))
+				}
+			}
+		}
+		copied, err := b.record.Workspace.copyIgnored(ctx, paths)
+		if err != nil {
+			return View{}, err
+		}
+		b.record.Workspace.CopiedPaths = append(b.record.Workspace.CopiedPaths, copied...)
 	}
 	// A stack fork has no worktree to build from.
 	builds, err := planBuilds(rendered, name, services, storeMounts, images, b.opts.Images, b.opts.NoBuild || kind == KindStack)
@@ -470,6 +663,12 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		}
 		volumes[store.Volume] = "bort-fork-" + name + "-" + rand.Text()
 	}
+	// Linked worktrees check binds against both images before selecting routes.
+	if existing && state.Source == "empty" {
+		for svc := range b.opts.Images {
+			kinds[svc] = replacements[svc]
+		}
+	}
 	routes := planRoutes(rendered, services, kinds)
 	for i := range routes {
 		if routes[i].Kind != kindPostgres {
@@ -478,7 +677,7 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		creds := renderedPgCreds(rendered, routes[i].Name)
 		routes[i].User, routes[i].Database = creds.User, creds.Database
 	}
-	plan := rewritePlan{Fork: name, SourceProject: sourceName, Services: services, Images: images, Volumes: volumes, StoreMounts: storeMounts, WorkspaceRoot: workspaceRoot, Routes: routes, DockerSockets: e.dockerSockets(), Platform: e.platform}
+	plan := rewritePlan{Fork: name, SourceProject: sourceName, Services: services, Images: images, Volumes: volumes, StoreMounts: storeMounts, WorkspaceRoot: workspaceRoot, ExistingWorktree: existing, Routes: routes, DockerSockets: e.dockerSockets(), Platform: e.platform}
 	compose, err := rewriteCompose(rendered, plan)
 	if err != nil {
 		return View{}, err
@@ -486,7 +685,14 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 
 	// Build before the capture, so a broken build never pauses the source.
 	if ws := b.record.Workspace; ws != nil && len(builds.Build) > 0 {
-		build, warnings, err := buildFile(rendered, name, builds.Build, forkPaths(ws.Repo, ws.Path, e.dir))
+		mapPath := forkPaths(ws.Repo, ws.Path, e.dir)
+		if ws.Existing {
+			mapPath = func(path string) string {
+				mapped := ws.linkedPath(ctx, unescapeCompose(path))
+				return strings.ReplaceAll(mapped, "$", "$$")
+			}
+		}
+		build, warnings, err := buildFile(rendered, name, builds.Build, mapPath)
 		if err != nil {
 			return View{}, err
 		}
@@ -507,7 +713,11 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		if src == nil {
 			hint = "To run the project's existing images instead, start it and pass --no-build."
 		}
-		if err := e.buildImages(ctx, name, buildPath, workingDir, envFiles, sortedKeys(build["services"].(map[string]any)), "The worktree holds only committed files and the ignored ones Bort copies.", hint); err != nil {
+		note := "The worktree holds only committed files and the ignored ones Bort copies."
+		if existing {
+			note = ""
+		}
+		if err := e.buildImages(ctx, name, buildPath, ws.Path, workingDir, envFiles, sortedKeys(build["services"].(map[string]any)), note, hint); err != nil {
 			return View{}, err
 		}
 	}
@@ -597,6 +807,15 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 			return View{}, refuse("store_mismatch", "Postgres %s started on a different cluster than the one restored at %s", svc, mount.PGData)
 		}
 	}
+	if existing && b.capture != nil {
+		for _, store := range b.capture.Stores {
+			if store.Kind == kindRedis && kinds[store.Service] == kindRedis {
+				if err := e.verifyRedis(ctx, name, store); err != nil {
+					return View{}, err
+				}
+			}
+		}
+	}
 	var started forkCompose
 	if err := readJSON(composePath, &started); err != nil {
 		return View{}, err
@@ -632,14 +851,9 @@ func (b *forkBuild) findSource(m manifest.Manifest, repo string) (manifest.App, 
 		}
 		return app, true, nil
 	}
-	var apps []manifest.App
-	if repo != "" {
-		apps = findProjects(m, repo, true)
-		if len(apps) == 0 {
-			apps = findProjects(m, repo, false)
-		}
-	} else {
-		apps = findProjects(m, b.path, false)
+	apps, err := findProjects(m, firstText(repo, b.path), repo != "")
+	if err != nil {
+		return manifest.App{}, false, err
 	}
 	switch len(apps) {
 	case 0:
@@ -676,7 +890,7 @@ func (b *forkBuild) captureOrJoin(ctx context.Context, src *sourceProject, maxAg
 	if src, err = e.rescan(ctx, src); err != nil {
 		return nil, nil, false, err
 	}
-	if capture := e.youngestCapture(src.Name, maxAge, b.started); capture != nil && capture.covers(src) {
+	if capture := e.youngestCapture(src.Name, realPath(src.WorkingDir), maxAge, b.started); capture != nil && capture.covers(src) {
 		if capture, lock, err := e.lockReadyCapture(capture.ID); err == nil {
 			e.emit(Event{Event: "joined", Capture: capture.ID, Message: "using capture " + capture.ID})
 			return capture, lock, true, nil
@@ -689,14 +903,16 @@ func (b *forkBuild) captureOrJoin(ctx context.Context, src *sourceProject, maxAg
 	return &capture, lock, false, nil
 }
 
-// covers reports whether the capture holds the data of every service of src.
-// One taken while a service was stopped does not, and a fork that joined it
-// would start that service empty. A store's data also needs the image that
-// prepared it: a newer Postgres does not start on an older one's files.
+// A join needs matching Compose inputs, stores and named volumes. A capture
+// taken while a store was stopped could otherwise start that store empty.
 func (c *CaptureRecord) covers(src *sourceProject) bool {
+	if !slices.Equal(c.ConfigFiles, src.ConfigFiles) || !slices.Equal(c.EnvFiles, src.EnvFiles) {
+		return false
+	}
 	for name, service := range src.Services {
 		if service.Kind != kindWriter && !slices.ContainsFunc(c.Stores, func(store CaptureStore) bool {
-			return store.Service == name && store.ImageID == service.ImageID && store.Target == service.DataTarget
+			return store.Service == name && store.ImageID == service.ImageID && store.Target == service.DataTarget &&
+				(service.Kind != kindPostgres || store.PGData == firstText(service.Env["PGDATA"], service.DataTarget)) && (service.Kind != kindRedis || store.RedisDir != "")
 		}) {
 			return false
 		}
@@ -774,15 +990,73 @@ func (e *Engine) lockReadyCapture(id string) (*CaptureRecord, *fileLock, error) 
 	return &capture, lock, nil
 }
 
-// youngestCapture returns the newest ready capture of project that froze at
-// or after since, or within maxAge.
-func (e *Engine) youngestCapture(project string, maxAge time.Duration, since time.Time) *CaptureRecord {
+// Offline, compare candidates with the worktree definition before building or
+// cloning. A more recent capture may have been taken with a service stopped.
+func (e *Engine) lockCompatibleCapture(candidates []CaptureRecord, rendered renderedCompose, services []string, kinds map[string]string) (*CaptureRecord, *fileLock, error) {
+	pgdata := map[string]string{}
+	for svc, kind := range kinds {
+		if kind == kindPostgres {
+			pgdata[svc] = renderedEnv(rendered, svc)["PGDATA"]
+		}
+	}
+	var firstErr, mismatch error
+next:
+	for _, candidate := range candidates {
+		volumes := make(map[string]bool, len(candidate.Volumes))
+		for _, v := range candidate.Volumes {
+			volumes[v.Source] = true
+		}
+		stores := map[string]CaptureStore{}
+		for _, store := range candidate.Stores {
+			stores[store.Service] = store
+		}
+		for _, svc := range services {
+			store := stores[svc]
+			if store.Kind != kinds[svc] || (store.Kind == kindRedis && store.RedisDir == "") {
+				continue next
+			}
+			if path := pgdata[svc]; path != "" && filepath.Clean(path) != filepath.Clean(store.Target) && !isWithin(path, store.Target) {
+				if mismatch == nil {
+					mismatch = refuse("no_running_stack", "PGDATA=%s for %s is outside capture %s's mount %s; choose a directory inside the mount or pass --state empty", path, svc, candidate.ID, store.Target)
+				}
+				continue next
+			}
+			for key, target := range serviceVolumeKeys(rendered, svc) {
+				if target == store.Target {
+					continue
+				}
+				name := composeVolumeName(rendered, key)
+				if !volumes[name] {
+					continue next
+				}
+			}
+		}
+		capture, lock, err := e.lockReadyCapture(candidate.ID)
+		if err == nil {
+			return capture, lock, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return nil, nil, firstErr
+	}
+	if mismatch != nil {
+		return nil, nil, mismatch
+	}
+	return nil, nil, refuse("no_running_stack", "no recent capture matches the worktree's stores and volumes; match the main stack's mounts and capture again or pass --state empty")
+}
+
+// Live joins require a directory match. Offline forks from the main checkout
+// retain project-name lookup, including captures made before SourceDir existed.
+func (e *Engine) youngestCapture(project, dir string, maxAge time.Duration, since time.Time) *CaptureRecord {
 	captures, err := e.listCaptures()
 	if err != nil {
 		return nil
 	}
 	for _, capture := range captures {
-		if capture.SourceProject != project || capture.Status != captureReady {
+		if capture.SourceProject != project || (dir != "" && capture.SourceDir != dir) || capture.Status != captureReady {
 			continue
 		}
 		if (!since.IsZero() && !capture.FrozenAt.Before(since)) || e.now().Sub(capture.FrozenAt) <= maxAge {
@@ -827,6 +1101,13 @@ func (e *Engine) cloneVolumes(ctx context.Context, rendered renderedCompose, pla
 			store.PGData = mount.PGData
 			restores[mount.Volume] = store
 		}
+		if plan.ExistingWorktree {
+			for _, key := range sortedKeys(volumes) {
+				if _, restoring := restores[key]; !restoring && sources[key] == "" {
+					return nil, refuse("no_running_stack", "capture %s lacks volume %s required by this worktree; match the main stack's mounts and capture again or pass --state empty", capture.ID, key)
+				}
+			}
+		}
 		message := fmt.Sprintf("copying %d volume(s) and restoring %d Postgres server(s) from %s", len(sources), len(restores), capture.ID)
 		if capture.SizeBytes > 0 {
 			message += fmt.Sprintf(", about %s per fork", humanBytes(capture.SizeBytes))
@@ -865,13 +1146,10 @@ func (e *Engine) cloneVolumes(ctx context.Context, rendered renderedCompose, pla
 	return empty, nil
 }
 
-// rollback removes what a failed fork created. The worktree goes only if it
-// is still exactly as created.
+// Rollback removes only worktrees created by the failed fork.
 func (b *forkBuild) rollback(ctx context.Context) {
 	e := b.e
 	e.removeStack(ctx, b.opts.Name, filepath.Join(e.forkDir(b.opts.Name), "compose.json"))
-	// The worktree was created by this failed command and holds nothing
-	// but copied files, so it goes with the rest.
 	if ws := b.record.Workspace; ws != nil {
 		_ = removeWorktree(ctx, *ws)
 	}
@@ -909,13 +1187,14 @@ func (e *Engine) removeStack(ctx context.Context, name, composePath string) {
 
 // DiscardResult reports what discard removed and what it kept.
 type DiscardResult struct {
-	Name           string `json:"name"`
-	StackRemoved   bool   `json:"stackRemoved"`
-	WorktreeKept   bool   `json:"worktreeKept"`
-	Worktree       string `json:"worktree,omitempty"`
-	Branch         string `json:"branch,omitempty"`
-	Reason         string `json:"reason,omitempty"`
-	CaptureRemoved string `json:"captureRemoved,omitempty"`
+	Name             string `json:"name"`
+	StackRemoved     bool   `json:"stackRemoved"`
+	WorktreeKept     bool   `json:"worktreeKept"`
+	ExistingWorktree bool   `json:"existingWorktree,omitempty"`
+	Worktree         string `json:"worktree,omitempty"`
+	Branch           string `json:"branch,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	CaptureRemoved   string `json:"captureRemoved,omitempty"`
 	// CaptureError says why Bort could not check or remove the fork's
 	// capture, which another fork may still use.
 	CaptureError string `json:"captureError,omitempty"`
@@ -961,7 +1240,10 @@ func (e *Engine) Discard(ctx context.Context, name string, forceWorktree bool) (
 	result := DiscardResult{Name: name, StackRemoved: true}
 	captureID := record.State.CaptureID
 	e.removeStack(ctx, name, filepath.Join(e.forkDir(name), "compose.json"))
-	if ws := record.Workspace; ws != nil {
+	if ws := record.Workspace; ws != nil && ws.Existing {
+		result.WorktreeKept, result.ExistingWorktree = true, true
+		result.Worktree, result.Branch, result.Reason = ws.Path, ws.Branch, "Bort did not create this worktree"
+	} else if ws != nil {
 		status, err := inspectWorktree(ctx, *ws)
 		if err != nil {
 			return result, err
@@ -980,7 +1262,7 @@ func (e *Engine) Discard(ctx context.Context, name string, forceWorktree bool) (
 			return result, err
 		}
 	}
-	if !result.WorktreeKept {
+	if !result.WorktreeKept || result.ExistingWorktree {
 		if err := os.RemoveAll(e.forkDir(name)); err != nil {
 			return result, err
 		}
@@ -1125,7 +1407,7 @@ func (e *Engine) view(ctx context.Context, record ForkRecord) View {
 	}
 	if ws := record.Workspace; ws != nil {
 		status, _ := inspectWorktree(ctx, *ws)
-		view.Workspace = &WorkspaceView{Path: ws.Path, Branch: ws.Branch, Ahead: status.Ahead, Dirty: len(status.Dirty) > 0, DiscardKeepsWorktree: status.keepReason() != ""}
+		view.Workspace = &WorkspaceView{Path: ws.Path, Branch: ws.Branch, Ahead: status.Ahead, Dirty: len(status.Dirty) > 0, DiscardKeepsWorktree: ws.Existing || status.keepReason() != ""}
 	}
 	ports := e.ingressPorts(ctx, record.Name)
 	for _, service := range record.Services {
@@ -1175,14 +1457,19 @@ func (e *Engine) ingressPorts(ctx context.Context, name string) map[int]int {
 	return ports
 }
 
-// renderedKinds classifies services from their rendered definition when no
-// stack runs, so a Postgres still gets its TCP route.
-func renderedKinds(rendered renderedCompose, services []string) map[string]string {
+// Use the requested image names because the pinned IDs carry no store names.
+func renderedKinds(rendered renderedCompose, services []string, overrides map[string]string) map[string]string {
 	defs, _ := rendered["services"].(map[string]any)
 	app := manifest.App{}
 	for _, name := range services {
 		definition, _ := defs[name].(map[string]any)
 		image, _ := definition["image"].(string)
+		image = firstText(overrides[name], image)
+		repo, _, _ := strings.Cut(familiarImage(image), "@")
+		repo, _, _ = strings.Cut(repo, ":")
+		if repo == "prometheuscommunity/postgres-exporter" || repo == "oliver006/redis_exporter" {
+			continue
+		}
 		app.Services = append(app.Services, manifest.Service{Name: name, Image: image, Labels: map[string]string{"com.docker.compose.service": name}})
 	}
 	kinds := map[string]string{}
