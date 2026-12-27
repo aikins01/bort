@@ -5,6 +5,7 @@ package fork
 import (
 	"context"
 	"crypto/rand"
+	"encoding/gob"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -382,7 +383,7 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 				return errServerChanged
 			}
 		}
-		record.Stores = append(record.Stores, CaptureStore{Service: pg.service.Name, Kind: kindPostgres, ImageID: pg.service.ImageID, Target: pg.service.DataTarget, WALLSN: lsn, Capture: fmt.Sprintf("bort-cap-%s-pg%d", record.ID, i)})
+		record.Stores = append(record.Stores, CaptureStore{Service: pg.service.Name, Kind: kindPostgres, ImageID: pg.service.ImageID, Target: pg.service.DataTarget, PGData: firstText(pg.service.Env["PGDATA"], pg.service.DataTarget), WALLSN: lsn, Capture: fmt.Sprintf("bort-cap-%s-pg%d", record.ID, i)})
 	}
 	for i, rc := range rediss {
 		if _, err := e.redis(ctx, rc.service, "BGSAVE"); err != nil {
@@ -444,18 +445,26 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 	}
 	for i, rc := range rediss {
 		store := &record.Stores[len(pgs)+i]
-		lastSave, err := e.finishRedisCapture(ctx, rc, filepath.Join(e.captureDir(record.ID), "redis-"+safeSegment(rc.service.Name)+".rdb"))
+		store.Dump = filepath.Join(e.captureDir(record.ID), store.Capture+".rdb")
+		lastSave, err := e.finishRedisCapture(ctx, rc, store.Dump)
 		if err != nil {
 			return err
 		}
-		store.Dump = filepath.Join(e.captureDir(record.ID), "redis-"+safeSegment(rc.service.Name)+".rdb")
 		store.LastSave = lastSave
 	}
 	for _, pg := range pgs {
 		pg.close()
 	}
 
-	if err := e.prepare(ctx, src, record, pgs, rediss); err != nil {
+	for i, pg := range pgs {
+		// Inventory strings can contain identifiers in a non-UTF-8 database encoding.
+		if err := writeDump(record.Stores[i].Dump+".inventory", func(file *os.File) error {
+			return gob.NewEncoder(file).Encode(pg.inventory)
+		}); err != nil {
+			return err
+		}
+	}
+	if err := e.prepare(ctx, src, record, rediss); err != nil {
 		return err
 	}
 	record.SizeBytes = e.measureVolumes(ctx, record)
@@ -538,12 +547,12 @@ func (e *Engine) openPgCapture(ctx context.Context, service *sourceService, capt
 // lockServer opens a session in every database and locks its tables. On any
 // failure it closes them all, so no lock is held between retries.
 func (e *Engine) lockServer(ctx context.Context, service *sourceService, app string) (_ *pgCapture, err error) {
-	names, maxTables, err := e.checkServer(ctx, service)
+	pg := &pgCapture{service: service, app: app}
+	names, maxTables, err := e.checkServer(ctx, pg)
 	if err != nil {
 		return nil, err
 	}
 	creds := service.pgCreds()
-	pg := &pgCapture{service: service, app: app}
 	defer func() {
 		if err != nil {
 			pg.close()

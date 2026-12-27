@@ -69,6 +69,21 @@ Passwords are never printed. Forks keep the source's credentials.
 
 When several forks of one project start together, one captures and the others wait and join it. A fork that waits longer than `--wait-timeout` exits with code 75 and the error code `capture_busy`. `bort fork`, `bort rebuild` and `bort discard` also exit with 75, and the error code `fork_busy`, while another command is creating, rebuilding or discarding a fork of that name.
 
+## Trying another image
+
+Use `--image service=image` to replace a service in the fork without editing Compose. For example, to try Postgres 18 on a copy of a running `db` service:
+
+```sh
+docker pull postgres:18-alpine
+bort fork --name try-pg18 --state live --image db=postgres:18-alpine
+```
+
+Repeat `--image` for other services. Bort looks up each image locally and pins its ID before capture. The replacement takes precedence over the service's build and `--no-build`. Other services still build as usual, and `bort rebuild` keeps the replacement in place. Bort refuses a different Redis image when copying Redis data.
+
+When the Postgres image ID or data directory changes, Bort restores the saved roles and database dumps into a fresh fork volume, then checks the copy against the capture. This also applies to `--state capture:<id>` if the running stack has changed since capture. The restore takes longer than copying the prepared volume. If an older capture lacks the data directory or inventory, take a new one with `--state live --max-capture-age 0`.
+
+Bort refuses a restore if the capture includes logins with MD5 passwords and the new server has SCRAM host rules. Those logins may no longer work. Migrate their passwords to SCRAM before taking a new capture. If an interrupted fork shows `unverified`, discard it and retry.
+
 ## Rebuilding
 
 `bort rebuild <name> <service>` builds a service again from the fork's worktree, including uncommitted changes there, and restarts it on the data the fork already has. It also builds the services that service's build starts from or copies, and every service built from those. Bort restarts each service whose images differ from the ones it last started on, together with any service that shares its network, IPC or PID namespace or takes its volumes. Volumes and the other containers stay as they are. A failed build ends with `build_failed`, and the fork keeps running its current images. A failed restart ends with `restart_failed`; the new images are built, and running the same command again restarts those services, even if you changed the code back in the meantime. Bort removes the replaced images once no tag or container uses them, or else when you discard the fork.

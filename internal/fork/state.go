@@ -191,6 +191,7 @@ type CaptureStore struct {
 	Kind    string `json:"kind"`
 	ImageID string `json:"imageId"`
 	Target  string `json:"target"`
+	PGData  string `json:"pgData,omitempty"`
 	Capture string `json:"capture"`
 	// Dump is the Redis save, or the Postgres server's roles.
 	Dump string `json:"dump,omitempty"`
@@ -204,6 +205,7 @@ type CaptureDatabase struct {
 	Name     string `json:"name"`
 	Snapshot string `json:"snapshot"`
 	Dump     string `json:"dump"`
+	SHA256   string `json:"sha256,omitempty"`
 }
 
 // FreezeRecord is written before any container is paused, so a watchdog or

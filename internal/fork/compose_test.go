@@ -27,6 +27,16 @@ func loadRendered(t *testing.T, name string) renderedCompose {
 	return rendered
 }
 
+func TestPostgresMountCannotHideCapturedData(t *testing.T) {
+	plan := rewritePlan{StoreMounts: map[string]storeMount{"db": {Target: "/data", PGData: "/data/pg/cluster", Volume: "bort-store-db"}}}
+	for _, target := range []string{"/data/pg", "/data/pg/cluster", "/data/pg/cluster/", "/data/pg/cluster/base", "/data/log"} {
+		_, err := rewriteMounts("db", []any{map[string]any{"type": "volume", "target": target}}, plan)
+		if (err == nil) != (target == "/data/log") {
+			t.Errorf("mount %s: %v", target, err)
+		}
+	}
+}
+
 func workspacePlan(rendered renderedCompose) rewritePlan {
 	services := []string{"cache", "db", "web", "writer"}
 	kinds := map[string]string{"db": kindPostgres, "cache": kindRedis}

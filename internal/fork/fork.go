@@ -4,6 +4,7 @@ package fork
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/aikins01/bort/internal/analyzer"
 	"github.com/aikins01/bort/internal/manifest"
+	"github.com/aikins01/bort/internal/pgdump"
 )
 
 const (
@@ -49,6 +51,8 @@ type ForkOptions struct {
 	AcceptExternalWriters bool
 	// NoBuild runs the source's images instead of building the fork's code.
 	NoBuild bool
+	// Images replaces runtime images by service name. Other builds may still need their Dockerfiles.
+	Images map[string]string
 }
 
 // View is what `bort fork` and `bort forks --json` report about one fork.
@@ -363,6 +367,10 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 		var lock *fileLock
 		if capture != nil && b.opts.State == StateAuto {
 			capture, lock, err = e.lockReadyCapture(capture.ID)
+			var problem *Error
+			if errors.As(err, &problem) && problem.Code == "capture_incomplete" {
+				return View{}, err
+			}
 		}
 		if capture != nil && lock != nil {
 			b.capture, b.captureLock = capture, lock
@@ -398,23 +406,51 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 			}
 		}
 		for _, svc := range services {
+			store, captured := stores[svc]
+			if captured && store.Kind != kinds[svc] {
+				return View{}, refuse("store_mismatch", "capture %s has %s data for %s, but the service has changed; take a new capture with --state live", b.capture.ID, store.Kind, svc)
+			}
 			if kinds[svc] != kindPostgres && kinds[svc] != kindRedis {
 				continue
 			}
-			target := ""
+			if b.capture != nil && !captured {
+				return View{}, refuse("capture_incomplete", "capture %s has no data for %s; take a new capture with --state live", b.capture.ID, svc)
+			}
+			target, pgdata := store.Target, store.PGData
 			if src != nil {
 				target = src.Services[svc].DataTarget
-			} else if store, ok := stores[svc]; ok {
-				target = store.Target
+				pgdata = firstText(src.Services[svc].Env["PGDATA"], target)
+			} else {
 				images[svc] = store.ImageID
 			}
-			if target != "" {
-				storeMounts[svc] = storeMount{Target: target, Volume: "bort-store-" + svc}
+			if kinds[svc] == kindRedis {
+				pgdata = ""
+			} else {
+				pgdata = firstText(renderedEnv(rendered, svc)["PGDATA"], pgdata)
+				if filepath.Clean(pgdata) != filepath.Clean(target) && !isWithin(pgdata, target) {
+					return View{}, refuse("store_mismatch", "PGDATA for %s is outside mount %s; start the source with the new mount before forking", svc, target)
+				}
 			}
+			storeMounts[svc] = storeMount{Target: target, Volume: "bort-store-" + svc, PGData: pgdata}
 		}
 	}
-	// A stack fork copies what runs and has no code of its own to build.
-	builds, err := planBuilds(rendered, name, services, storeMounts, images, b.opts.NoBuild || kind == KindStack)
+	for _, svc := range sortedKeys(b.opts.Images) {
+		if _, ok := slices.BinarySearch(services, svc); !ok {
+			return View{}, refuse("unknown_service", "--image names %s, which is not in this fork; choose one of %s", svc, strings.Join(services, ", "))
+		}
+		ref := b.opts.Images[svc]
+		out, err := e.docker.Output(ctx, "image", "inspect", "--format", "{{.Id}}", "--", ref)
+		if err != nil {
+			return View{}, refuse("no_image", "cannot use %s for %s; pull or build the image locally first: %v", ref, svc, err)
+		}
+		id := strings.TrimSpace(string(out))
+		if kinds[svc] == kindRedis && state.Source == "capture" && b.capture == nil && id != images[svc] {
+			return View{}, refuse("store_mismatch", "Bort cannot verify Redis data on a different image; omit --image for %s", svc)
+		}
+		images[svc] = id
+	}
+	// A stack fork has no worktree to build from.
+	builds, err := planBuilds(rendered, name, services, storeMounts, images, b.opts.Images, b.opts.NoBuild || kind == KindStack)
 	if err != nil {
 		return View{}, err
 	}
@@ -425,11 +461,14 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 			if store, ok := storeMounts[svc]; ok && store.Target == target {
 				continue
 			}
-			volumes[key] = fmt.Sprintf("bort-fork-%s-%s", name, safeSegment(key))
+			volumes[key] = "bort-fork-" + name + "-" + rand.Text()
 		}
 	}
 	for svc, store := range storeMounts {
-		volumes[store.Volume] = fmt.Sprintf("bort-fork-%s-store-%s", name, safeSegment(svc))
+		if _, exists := volumes[store.Volume]; exists {
+			return View{}, refuse("store_mismatch", "volume %s conflicts with the fork's data volume for %s", store.Volume, svc)
+		}
+		volumes[store.Volume] = "bort-fork-" + name + "-" + rand.Text()
 	}
 	routes := planRoutes(rendered, services, kinds)
 	for i := range routes {
@@ -489,7 +528,7 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 	b.record.Services = routes
 	composePath := filepath.Join(e.forkDir(name), "compose.json")
 	b.record.ComposeFile = composePath
-	empty, err := e.cloneVolumes(ctx, name, rendered, volumes, storeMounts, b.capture)
+	empty, err := e.cloneVolumes(ctx, rendered, plan, b.capture)
 	if err != nil {
 		return View{}, err
 	}
@@ -513,13 +552,50 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 	if err := writeJSONAtomic(composePath, compose); err != nil {
 		return View{}, err
 	}
-	if err := writeJSONAtomic(e.forkRecordPath(name), b.record); err != nil {
+	// Keep interrupted restores discardable without advertising an aligned fork.
+	pending := b.record
+	for _, mount := range storeMounts {
+		if mount.SystemID != "" {
+			pending.State.Level, pending.ComposeFile = "unverified", ""
+			pending.Services = nil
+			pending.Warnings = append(slices.Clone(pending.Warnings), "Postgres restore verification has not finished; discard and retry if the fork was interrupted")
+			break
+		}
+	}
+	if err := writeJSONAtomic(e.forkRecordPath(name), pending); err != nil {
 		return View{}, err
 	}
-	_ = os.Remove(filepath.Join(e.forkDir(name), "reserved"))
 	e.phase("start", "starting "+forkProject(name))
 	if err := e.docker.Run(ctx, nil, nil, append(composeArgs(forkProject(name), "", []string{composePath}, envFiles), "up", "-d")...); err != nil {
 		return View{}, fmt.Errorf("start the fork: %w", err)
+	}
+	for svc, mount := range storeMounts {
+		if mount.SystemID == "" {
+			continue
+		}
+		verify, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		out, err := e.docker.Output(verify, "ps", "-q", "--filter", "label="+labelFork+"="+name, "--filter", "label="+labelService+"="+svc)
+		if err != nil {
+			return View{}, fmt.Errorf("find restored Postgres %s: %w", svc, err)
+		}
+		if len(strings.Fields(string(out))) != 1 {
+			return View{}, refuse("store_mismatch", "cannot find one running Postgres container for restored service %s", svc)
+		}
+		container := strings.TrimSpace(string(out))
+		creds := pgdump.CredsFromEnv(renderedEnv(rendered, svc))
+		creds.Database = "template1"
+		if err := pgdump.WaitReady(verify, e.docker, container, creds, 2*time.Minute, 500*time.Millisecond); err != nil {
+			return View{}, fmt.Errorf("start restored Postgres %s: %w", svc, err)
+		}
+		data, err := pgdump.Query(verify, e.docker, container, creds, e.dir, systemIDQuery)
+		cancel()
+		if err != nil {
+			return View{}, fmt.Errorf("identify running Postgres %s: %w", svc, err)
+		}
+		if len(data) != 1 || data[0] != mount.SystemID {
+			return View{}, refuse("store_mismatch", "Postgres %s started on a different cluster than the one restored at %s", svc, mount.PGData)
+		}
 	}
 	var started forkCompose
 	if err := readJSON(composePath, &started); err != nil {
@@ -527,11 +603,11 @@ func (b *forkBuild) run(ctx context.Context, captureRef string, pinnedCapture bo
 	}
 	// A service missing from the fingerprints only restarts on the next
 	// rebuild, so an image Docker failed to inspect needs no error here.
-	if b.record.Started, _ = e.startedImages(ctx, name, started); len(b.record.Started) > 0 {
-		if err := writeJSONAtomic(e.forkRecordPath(name), b.record); err != nil {
-			return View{}, err
-		}
+	b.record.Started, _ = e.startedImages(ctx, name, started)
+	if err := writeJSONAtomic(e.forkRecordPath(name), b.record); err != nil {
+		return View{}, err
 	}
+	_ = os.Remove(filepath.Join(e.forkDir(name), "reserved"))
 	return e.view(ctx, b.record), nil
 }
 
@@ -690,10 +766,9 @@ func (e *Engine) lockReadyCapture(id string) (*CaptureRecord, *fileLock, error) 
 		return nil, nil, refuse("capture_not_found", "no ready capture %s on this Docker engine; run `bort captures` to list them", id)
 	}
 	for _, store := range capture.Stores {
-		// Captures made before Bort copied whole servers hold one database.
-		if store.Kind == kindPostgres && len(store.Databases) == 0 {
+		if store.Kind == kindPostgres && (len(store.Databases) == 0 || store.PGData == "") {
 			lock.Release()
-			return nil, nil, refuse("capture_incomplete", "capture %s was made by an older Bort and may lack databases, roles and grants; start the source project and fork with --state live to take a new one", id)
+			return nil, nil, refuse("capture_incomplete", "capture %s lacks the Postgres database list or data directory; start the source project and fork with --state live --max-capture-age 0 to take a new one", id)
 		}
 	}
 	return &capture, lock, nil
@@ -719,12 +794,12 @@ func (e *Engine) youngestCapture(project string, maxAge time.Duration, since tim
 	return nil
 }
 
-// cloneVolumes creates each fork volume and fills it from the capture: a
-// store's prepared volume, or the captured copy of the source volume with
-// the same Docker name. It returns the stores and compose volumes the capture
-// lacks. Release 1 makes full copies.
-func (e *Engine) cloneVolumes(ctx context.Context, name string, rendered renderedCompose, volumes map[string]string, stores map[string]storeMount, capture *CaptureRecord) (empty []string, err error) {
+// cloneVolumes copies prepared volumes unless the selected Postgres image
+// or data layout changed. Image tags alone cannot tell us the major version.
+func (e *Engine) cloneVolumes(ctx context.Context, rendered renderedCompose, plan rewritePlan, capture *CaptureRecord) (empty []string, err error) {
+	name, volumes := plan.Fork, plan.Volumes
 	sources := map[string]string{}
+	restores := map[string]CaptureStore{}
 	if capture != nil {
 		byName := map[string]string{}
 		for _, volume := range capture.Volumes {
@@ -736,11 +811,23 @@ func (e *Engine) cloneVolumes(ctx context.Context, name string, rendered rendere
 			}
 		}
 		for _, store := range capture.Stores {
-			if mount, ok := stores[store.Service]; ok {
-				sources[mount.Volume] = store.Capture
+			mount, ok := plan.StoreMounts[store.Service]
+			if !ok {
+				continue
 			}
+			image := plan.Images[store.Service]
+			if image == store.ImageID && mount.Target == store.Target && store.PGData == mount.PGData {
+				sources[mount.Volume] = store.Capture
+				continue
+			}
+			if store.Kind != kindPostgres {
+				return nil, refuse("store_mismatch", "Redis service %s needs the image and mount %s from capture %s; restore the original configuration or take a new capture with --state live --max-capture-age 0", store.Service, store.Target, capture.ID)
+			}
+			store.ImageID, store.Target, store.Capture = image, mount.Target, volumes[mount.Volume]
+			store.PGData = mount.PGData
+			restores[mount.Volume] = store
 		}
-		message := fmt.Sprintf("cloning %d volume(s) from %s as full copies", len(sources), capture.ID)
+		message := fmt.Sprintf("copying %d volume(s) and restoring %d Postgres server(s) from %s", len(sources), len(restores), capture.ID)
 		if capture.SizeBytes > 0 {
 			message += fmt.Sprintf(", about %s per fork", humanBytes(capture.SizeBytes))
 		}
@@ -748,13 +835,26 @@ func (e *Engine) cloneVolumes(ctx context.Context, name string, rendered rendere
 	}
 	for _, key := range sortedKeys(volumes) {
 		labels := map[string]string{labelFork: name}
+		labels["bort.creation"] = rand.Text()
 		if capture != nil {
 			labels[labelForkCapture] = capture.ID
 		}
 		if err := e.createVolume(ctx, volumes[key], labels); err != nil {
 			return nil, err
 		}
-		if from := sources[key]; from != "" {
+		if store, ok := restores[key]; ok {
+			e.phase("restore", "restoring "+store.Service+" from capture "+capture.ID+" on the fork's image")
+			service := &sourceService{Name: store.Service, Env: renderedEnv(rendered, store.Service)}
+			service.Env["PGDATA"] = store.PGData
+			mount := plan.StoreMounts[store.Service]
+			mount.Creation = labels["bort.creation"]
+			if err := e.preparePostgres(ctx, e.forkDir(name), labelFork+"="+name, service, store, &mount); err != nil {
+				return nil, fmt.Errorf("restore %s from capture %s: %w", store.Service, capture.ID, err)
+			}
+			plan.StoreMounts[store.Service] = mount
+		} else if err := e.checkForkVolume(ctx, volumes[key], labels["bort.creation"]); err != nil {
+			return nil, err
+		} else if from := sources[key]; from != "" {
 			if err := e.copyVolume(ctx, from, volumes[key], map[string]string{labelFork: name}); err != nil {
 				return nil, fmt.Errorf("clone %s: %w", key, err)
 			}
@@ -1013,7 +1113,9 @@ func (e *Engine) status(ctx context.Context, name string) string {
 func (e *Engine) view(ctx context.Context, record ForkRecord) View {
 	view := View{Name: record.Name, Kind: record.Kind, Project: record.Project, State: record.State, Warnings: record.Warnings, Recorded: true, Services: []ServiceView{}}
 	view.Status = e.status(ctx, record.Name)
-	if record.ComposeFile == "" && record.Workspace != nil {
+	if record.State.Level == "unverified" {
+		view.Status = "unverified"
+	} else if record.ComposeFile == "" && record.Workspace != nil {
 		view.Status = "worktree-only"
 	}
 	if view.State.CaptureID != "" {
@@ -1097,17 +1199,22 @@ func renderedKinds(rendered renderedCompose, services []string) map[string]strin
 
 type pgIdentity struct{ User, Database string }
 
-func renderedPgCreds(rendered renderedCompose, service string) pgIdentity {
+func renderedEnv(rendered renderedCompose, service string) map[string]string {
 	defs, _ := rendered["services"].(map[string]any)
 	definition, _ := defs[service].(map[string]any)
 	env := map[string]string{}
 	if raw, ok := definition["environment"].(map[string]any); ok {
 		for key, value := range raw {
 			if value != nil {
-				env[key] = fmt.Sprint(value)
+				env[key] = unescapeCompose(fmt.Sprint(value))
 			}
 		}
 	}
+	return env
+}
+
+func renderedPgCreds(rendered renderedCompose, service string) pgIdentity {
+	env := renderedEnv(rendered, service)
 	user := firstText(env["PGUSER"], env["POSTGRES_USER"], "postgres")
 	return pgIdentity{User: user, Database: firstText(env["PGDATABASE"], env["POSTGRES_DB"], user)}
 }

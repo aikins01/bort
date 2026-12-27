@@ -13,6 +13,21 @@ import (
 	"testing"
 )
 
+func TestForkRejectsInvalidImageFlags(t *testing.T) {
+	for _, args := range [][]string{{"--image", "db"}, {"--image", "db="}, {"--image", "=postgres"}, {"--image", "db=postgres:17", "--image", "db=postgres:18"}} {
+		err := runFork(context.Background(), args, io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "--image") {
+			t.Errorf("fork %v: %v, want an --image error", args, err)
+		}
+		var stdout bytes.Buffer
+		var reply struct{ Error struct{ Code string } }
+		err = runFork(context.Background(), append(args, "--json"), &stdout, io.Discard)
+		if err == nil || json.Unmarshal(stdout.Bytes(), &reply) != nil || reply.Error.Code != "invalid_image" {
+			t.Errorf("fork %v --json: %v, %s", args, err, stdout.String())
+		}
+	}
+}
+
 // capturesDocker is an engine whose capture volumes are the files in
 // $VOLUMES. Removing c-stuck fails.
 const capturesDocker = `#!/bin/sh

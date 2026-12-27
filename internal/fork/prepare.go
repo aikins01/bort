@@ -4,6 +4,7 @@ package fork
 
 import (
 	"context"
+	"encoding/gob"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,11 +18,7 @@ import (
 // prepare turns each captured store into a sealed volume that a fork starts
 // from directly, once per capture rather than once per fork. Afterwards
 // capture volumes are only mounted read-only, and only by helpers.
-func (e *Engine) prepare(ctx context.Context, src *sourceProject, record *CaptureRecord, pgs []*pgCapture, rediss []*redisCapture) error {
-	inventories := map[string]pgInventory{}
-	for _, pg := range pgs {
-		inventories[pg.service.Name] = pg.inventory
-	}
+func (e *Engine) prepare(ctx context.Context, src *sourceProject, record *CaptureRecord, rediss []*redisCapture) error {
 	redisByService := map[string]*redisCapture{}
 	for _, rc := range rediss {
 		redisByService[rc.service.Name] = rc
@@ -29,10 +26,13 @@ func (e *Engine) prepare(ctx context.Context, src *sourceProject, record *Captur
 	for _, store := range record.Stores {
 		service := src.Services[store.Service]
 		e.phase("capture.prepare", "preparing "+store.Service)
+		if err := e.createVolume(ctx, store.Capture, e.captureLabels(record.ID)); err != nil {
+			return fmt.Errorf("prepare %s: %w", store.Service, err)
+		}
 		var err error
 		switch store.Kind {
 		case kindPostgres:
-			err = e.preparePostgres(ctx, record.ID, service, store, inventories[store.Service])
+			err = e.preparePostgres(ctx, e.captureDir(record.ID), labelCapture+"="+record.ID, service, store, nil)
 		case kindRedis:
 			err = e.prepareRedis(ctx, record.ID, service, store, redisByService[store.Service])
 		}
@@ -43,34 +43,85 @@ func (e *Engine) prepare(ctx context.Context, src *sourceProject, record *Captur
 	return nil
 }
 
+// Docker returns an existing volume unchanged when its name is taken.
+func (e *Engine) checkForkVolume(ctx context.Context, volume, creation string) error {
+	owner, err := e.docker.Output(ctx, "volume", "inspect", "--format", `{{index .Labels "bort.creation"}}`, volume)
+	if err != nil {
+		return fmt.Errorf("inspect fork volume %s: %w", volume, err)
+	}
+	if strings.TrimSpace(string(owner)) != creation {
+		return refuse("store_mismatch", "cannot confirm that fork volume %s is new", volume)
+	}
+	return nil
+}
+
+const systemIDQuery = "SELECT system_identifier FROM pg_control_system()"
+
 // preparePostgres restores the roles and every database into a new data
-// volume with the source's own image, checkpoints, and stops the server
+// volume with the selected image, checkpoints, and stops the server
 // cleanly. Forks then start without crash recovery, and without init scripts,
 // because the data directory is not empty.
-func (e *Engine) preparePostgres(ctx context.Context, captureID string, service *sourceService, store CaptureStore, inventory pgInventory) error {
-	labels := e.captureLabels(captureID)
-	if err := e.createVolume(ctx, store.Capture, labels); err != nil {
-		return err
+func (e *Engine) preparePostgres(ctx context.Context, dir, label string, service *sourceService, store CaptureStore, forkMount *storeMount) error {
+	var inventory pgInventory
+	file, err := os.Open(store.Dump + ".inventory")
+	if err == nil {
+		err = gob.NewDecoder(file).Decode(&inventory)
+		file.Close()
 	}
-	envFile, err := e.writePostgresEnv(captureID, service)
+	if err != nil {
+		return refuse("capture_incomplete", "cannot verify a restore of %s without its Postgres inventory; take a new capture with --state live --max-capture-age 0: %v", store.Service, err)
+	}
+	envFile, err := writePostgresEnv(dir, service)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(envFile)
 	name := store.Capture + "-prep"
-	out, err := e.docker.Output(ctx, "run", "-d", "--network", "none", "--name", name, "--label", labelCapture+"="+captureID,
+	out, err := e.docker.Output(ctx, "create", "--network", "none", "--name", name, "--label", label,
 		"--env-file", envFile, "-v", store.Capture+":"+store.Target, store.ImageID)
 	if err != nil {
 		return fmt.Errorf("start the prepare container: %w", err)
 	}
 	container := strings.TrimSpace(string(out))
-	defer func() { _, _ = e.docker.Output(context.WithoutCancel(ctx), "rm", "-f", container) }()
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_, _ = e.docker.Output(cleanup, "rm", "-fv", container)
+	}()
+	// The container pins the volume while we check it, before initdb writes.
+	if forkMount != nil {
+		if err := e.checkForkVolume(ctx, store.Capture, forkMount.Creation); err != nil {
+			return err
+		}
+	}
+	if _, err := e.docker.Output(ctx, "start", container); err != nil {
+		return fmt.Errorf("start the prepare container: %w", err)
+	}
 	creds := service.pgCreds()
 	if err := pgdump.WaitReady(ctx, e.docker, container, creds, 2*time.Minute, 500*time.Millisecond); err != nil {
 		return err
 	}
 	if err := e.restoreServer(ctx, container, creds, store, inventory); err != nil {
 		return err
+	}
+	// The restore removes any bootstrap database absent from the capture.
+	creds.Database = "template1"
+	if forkMount != nil {
+		incompatible, err := pgdump.Query(ctx, e.docker, container, creds, e.dir, `SELECT 1 WHERE EXISTS (SELECT FROM pg_authid WHERE rolcanlogin AND rolpassword LIKE 'md5%') AND EXISTS (SELECT FROM pg_hba_file_rules WHERE type LIKE 'host%' AND auth_method = 'scram-sha-256')`)
+		if err != nil {
+			return fmt.Errorf("check restored login compatibility: %w", err)
+		}
+		if len(incompatible) != 0 {
+			return refuse("store_mismatch", "cannot verify MD5 logins against the replacement's SCRAM host rules; migrate the source passwords to SCRAM and take a fresh capture")
+		}
+		ids, err := pgdump.Query(ctx, e.docker, container, creds, e.dir, systemIDQuery)
+		if err != nil {
+			return fmt.Errorf("identify restored cluster: %w", err)
+		}
+		if len(ids) != 1 || ids[0] == "" {
+			return fmt.Errorf("missing restored Postgres system identifier")
+		}
+		forkMount.SystemID = ids[0]
 	}
 	if _, err := pgdump.Query(ctx, e.docker, container, creds, e.dir, "CHECKPOINT"); err != nil {
 		return fmt.Errorf("checkpoint: %w", err)
@@ -82,7 +133,7 @@ func (e *Engine) preparePostgres(ctx context.Context, captureID string, service 
 	if pgdata == "" {
 		pgdata = store.Target
 	}
-	control, err := e.docker.Output(ctx, "run", "--rm", "--network", "none", "--label", labelCapture+"="+captureID,
+	control, err := e.docker.Output(ctx, "run", "--rm", "--network", "none", "--label", label,
 		"-u", "postgres", "-v", store.Capture+":"+store.Target, "--entrypoint", "pg_controldata", store.ImageID, pgdata)
 	if err != nil {
 		return fmt.Errorf("read pg_controldata: %w", err)
@@ -102,10 +153,8 @@ func controlState(text string) string {
 	return ""
 }
 
-// writePostgresEnv passes the source's Postgres settings to the prepare
-// container in a private file, so the password never appears in process
-// arguments.
-func (e *Engine) writePostgresEnv(captureID string, service *sourceService) (string, error) {
+// writePostgresEnv uses a private file to keep passwords out of process arguments.
+func writePostgresEnv(dir string, service *sourceService) (string, error) {
 	var keys []string
 	for key := range service.Env {
 		if strings.HasPrefix(key, "POSTGRES_") || key == "PGDATA" {
@@ -121,7 +170,7 @@ func (e *Engine) writePostgresEnv(captureID string, service *sourceService) (str
 		}
 		lines = append(lines, key+"="+value)
 	}
-	path := filepath.Join(e.captureDir(captureID), ".prepare-"+safeSegment(service.Name)+".env")
+	path := filepath.Join(dir, ".prepare-"+safeSegment(service.Name)+".env")
 	return path, os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
 }
 
@@ -129,10 +178,6 @@ func (e *Engine) writePostgresEnv(captureID string, service *sourceService) (str
 // production uses AOF, Redis writes its own AOF base before shutting down,
 // so the fork starts with the configuration the source runs.
 func (e *Engine) prepareRedis(ctx context.Context, captureID string, service *sourceService, store CaptureStore, rc *redisCapture) error {
-	labels := e.captureLabels(captureID)
-	if err := e.createVolume(ctx, store.Capture, labels); err != nil {
-		return err
-	}
 	dir := strings.TrimRight(rc.dir, "/")
 	out, err := e.docker.Output(ctx, "create", "--network", "none", "--label", labelCapture+"="+captureID,
 		"-v", store.Capture+":"+store.Target, store.ImageID,

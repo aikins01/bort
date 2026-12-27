@@ -726,6 +726,19 @@ func TestReserveRefusesANameAnotherForkIsCreating(t *testing.T) {
 	}
 }
 
+func TestOlderCaptureWithoutPostgresDirectoryIsRefused(t *testing.T) {
+	e := testEngine(t, &fakeDocker{t: t})
+	record := CaptureRecord{APIVersion: captureAPIVersion, ID: "c-old", Status: captureReady, Stores: []CaptureStore{{Kind: kindPostgres, Databases: []CaptureDatabase{{Name: "shop"}}}}}
+	if err := e.writeCapture(record); err != nil {
+		t.Fatal(err)
+	}
+	_, lock, err := e.lockReadyCapture(record.ID)
+	var problem *Error
+	if lock != nil || !errors.As(err, &problem) || problem.Code != "capture_incomplete" {
+		t.Fatalf("capture without PGDATA: lock %v, error %v", lock, err)
+	}
+}
+
 func TestGarbageCollectionWaitsForAClone(t *testing.T) {
 	e := testEngine(t, &fakeDocker{t: t})
 	record := CaptureRecord{APIVersion: captureAPIVersion, ID: "c-1", SourceProject: "shop", Status: captureReady, Implicit: true}

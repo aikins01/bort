@@ -4,7 +4,9 @@ package fork
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -50,10 +52,11 @@ UNION ALL SELECT format('%I is at version %s but the image installs %s', e.extna
 const databasesQuery = `SELECT datname FROM pg_database WHERE datname <> 'template0' AND datallowconn AND datconnlimit <> -2 ORDER BY datistemplate DESC, datname`
 
 // rolesQuery and databaseDetailsQuery hash passwords and setting values, which
-// may be secrets, because a mismatch is printed.
+// may be secrets, because a mismatch is printed. Before 16, membership
+// inherited according to the member role and always allowed SET ROLE.
 const rolesQuery = `
-SELECT format('role %I (super=%s inherit=%s createrole=%s createdb=%s login=%s replication=%s bypassrls=%s limit=%s until=%s password=%s)', rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconnlimit, extract(epoch FROM rolvaliduntil), hashtext(rolpassword)) FROM pg_authid WHERE rolname !~ '^pg_'
-UNION SELECT format('membership of %I in %I (admin=%s inherit=%s set=%s)', m.rolname, g.rolname, a.admin_option, to_jsonb(a)->>'inherit_option', to_jsonb(a)->>'set_option') FROM pg_auth_members a JOIN pg_authid m ON m.oid = a.member JOIN pg_authid g ON g.oid = a.roleid WHERE m.rolname !~ '^pg_'
+SELECT format('role %I (super=%s inherit=%s createrole=%s createdb=%s login=%s replication=%s bypassrls=%s limit=%s until=%s password=%s)', rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconnlimit, encode(timestamptz_send(rolvaliduntil), 'hex'), hashtext(rolpassword)) FROM pg_authid WHERE rolname !~ '^pg_'
+UNION SELECT format('membership of %I in %I (admin=%s inherit=%s set=%s)', m.rolname, g.rolname, a.admin_option, coalesce(to_jsonb(a)->>'inherit_option', m.rolinherit::text), coalesce(to_jsonb(a)->>'set_option', 'true')) FROM pg_auth_members a JOIN pg_authid m ON m.oid = a.member JOIN pg_authid g ON g.oid = a.roleid WHERE m.rolname !~ '^pg_'
 UNION SELECT format('setting %s for role %s (value=%s)', split_part(c, '=', 1), coalesce(quote_ident(r.rolname), 'ALL'), hashtext(c)) FROM pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) c LEFT JOIN pg_authid r ON r.oid = s.setrole WHERE s.setdatabase = 0`
 
 const databaseDetailsQuery = `
@@ -76,6 +79,7 @@ WITH objects(kind, name, owner, acl) AS (
   WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = 'pg_proc'::regclass AND e.objid = p.oid AND e.deptype IN ('e', 'i'))
 )
 SELECT format('%s %s (owner=%I)', o.kind, o.name, r.rolname) FROM objects o JOIN pg_authid r ON r.oid = o.owner
+UNION SELECT format('extension %I (version=%s owner=%I)', extname, extversion, pg_get_userbyid(extowner)) FROM pg_extension WHERE extname <> 'plpgsql'
 UNION SELECT format('grant of %s on %s %s to %s', a.privilege_type || CASE WHEN a.is_grantable THEN ' with grant option' ELSE '' END, o.kind, o.name, coalesce(quote_ident(g.rolname), 'PUBLIC')) FROM objects o CROSS JOIN LATERAL aclexplode(o.acl) a LEFT JOIN pg_authid g ON g.oid = a.grantee`
 
 // errServerChanged means the server changed under the capture in a way its
@@ -85,18 +89,19 @@ var errServerChanged = &Error{Code: "postgres_changed", Message: "databases, tab
 
 // pgInventory is what the source held at the capture's moment.
 type pgInventory struct {
-	roles     []string
-	databases []string
-	// objects and publicOwner are keyed by database name. A database without
-	// a public schema has no publicOwner.
-	objects     map[string][]string
-	publicOwner map[string]string
+	Major     int
+	Roles     []string
+	Databases []string
+	// Both maps use database names. An empty owner means no public schema.
+	Objects     map[string][]string
+	PublicOwner map[string]string
 }
 
 // checkServer lists the databases to capture and says how many tables may be
 // locked in all of them together. It refuses a server that the dump tools
 // cannot copy in full.
-func (e *Engine) checkServer(ctx context.Context, service *sourceService) ([]string, int, error) {
+func (e *Engine) checkServer(ctx context.Context, pg *pgCapture) ([]string, int, error) {
+	service := pg.service
 	identity, err := pgdump.Query(ctx, e.docker, service.ContainerID, service.pgCreds(), e.dir, identityQuery)
 	if err != nil {
 		return nil, 0, fmt.Errorf("inspect Postgres in %s: %w", service.Name, err)
@@ -104,7 +109,9 @@ func (e *Engine) checkServer(ctx context.Context, service *sourceService) ([]str
 	superuser, versionNum, _ := strings.Cut(strings.Join(identity, ""), "|")
 	// pg_dump before Postgres 11 does not record that a database is a
 	// template, so template1 cannot be recreated.
-	if version, _ := strconv.Atoi(versionNum); version < 110000 {
+	version, _ := strconv.Atoi(versionNum)
+	pg.inventory.Major = version / 10000
+	if pg.inventory.Major < 11 {
 		return nil, 0, refuse("postgres_version", "%s runs a Postgres older than 11, which Bort cannot copy", service.Name)
 	}
 	if superuser != "true" {
@@ -169,11 +176,12 @@ func (p *pgCapture) readInventory() error {
 	if !slices.Equal(names, opened) {
 		return errServerChanged
 	}
-	p.inventory = pgInventory{objects: map[string][]string{}, publicOwner: map[string]string{}}
-	if p.inventory.roles, err = p.databases[0].session.query(rolesQuery + ";"); err != nil {
+	p.inventory.Objects = map[string][]string{}
+	p.inventory.PublicOwner = map[string]string{}
+	if p.inventory.Roles, err = p.databases[0].session.query(rolesQuery + ";"); err != nil {
 		return err
 	}
-	if p.inventory.databases, err = p.databases[0].session.query(databaseDetailsQuery + ";"); err != nil {
+	if p.inventory.Databases, err = p.databases[0].session.query(databaseDetailsQuery + ";"); err != nil {
 		return err
 	}
 	for _, db := range p.databases {
@@ -185,7 +193,7 @@ func (p *pgCapture) readInventory() error {
 		if len(lost) > 0 {
 			return errServerChanged
 		}
-		if p.inventory.objects[db.name], err = db.session.query(objectsQuery + ";"); err != nil {
+		if p.inventory.Objects[db.name], err = db.session.query(objectsQuery + ";"); err != nil {
 			return err
 		}
 		// Names in objects can hold newlines, so no SQL is built from them.
@@ -193,7 +201,7 @@ func (p *pgCapture) readInventory() error {
 		if err != nil {
 			return err
 		}
-		p.inventory.publicOwner[db.name] = strings.Join(owner, "\n")
+		p.inventory.PublicOwner[db.name] = strings.Join(owner, "\n")
 	}
 	return nil
 }
@@ -205,7 +213,9 @@ func (e *Engine) dumpRoles(ctx context.Context, captureID string, pg *pgCapture,
 		return fmt.Errorf("list what %s holds: %w", pg.service.Name, err)
 	}
 	creds := pg.service.pgCreds()
-	store.Dump = e.pgDumpPath(captureID, pg) + "-roles.sql"
+	// Capture volume names include the store index, so even db and DB
+	// have distinct dumps on case-insensitive filesystems.
+	store.Dump = filepath.Join(e.captureDir(captureID), store.Capture+"-roles.sql")
 	e.phase("capture.dump", "dumping the roles in "+pg.service.Name)
 	if err := writeDump(store.Dump, func(file *os.File) error {
 		return pgdump.DumpGlobals(ctx, e.docker, pg.service.ContainerID, creds, pg.app, e.dir, file)
@@ -216,27 +226,24 @@ func (e *Engine) dumpRoles(ctx context.Context, captureID string, pg *pgCapture,
 	if err != nil {
 		return fmt.Errorf("list the roles in %s: %w", pg.service.Name, err)
 	}
-	if len(inventoryDiff(pg.inventory.roles, roles)) > 0 {
+	if len(inventoryDiff(pg.inventory.Roles, roles)) > 0 {
 		return errServerChanged
 	}
 	return nil
-}
-
-func (e *Engine) pgDumpPath(captureID string, pg *pgCapture) string {
-	return filepath.Join(e.captureDir(captureID), "pg-"+safeSegment(pg.service.Name))
 }
 
 // dumpDatabases dumps each database from its snapshot and ends its session as
 // soon as the dump is complete.
 func (e *Engine) dumpDatabases(ctx context.Context, captureID string, pg *pgCapture, store *CaptureStore) error {
 	creds := pg.service.pgCreds()
-	base := e.pgDumpPath(captureID, pg)
+	base := filepath.Join(e.captureDir(captureID), store.Capture)
 	for i, db := range pg.databases {
 		e.phase("capture.dump", fmt.Sprintf("dumping %s/%s from the exported snapshot", pg.service.Name, db.name))
 		creds.Database = db.name
 		captured := CaptureDatabase{Name: db.name, Snapshot: db.snapshot, Dump: fmt.Sprintf("%s-%d.dump", base, i)}
+		hash := sha256.New()
 		if err := writeDump(captured.Dump, func(file *os.File) error {
-			return pgdump.DumpDatabase(ctx, e.docker, pg.service.ContainerID, creds, db.snapshot, pg.app, e.dir, file)
+			return pgdump.DumpDatabase(ctx, e.docker, pg.service.ContainerID, creds, db.snapshot, pg.app, e.dir, io.MultiWriter(file, hash))
 		}); err != nil {
 			return fmt.Errorf("dump %s/%s: %w", pg.service.Name, db.name, err)
 		}
@@ -244,6 +251,7 @@ func (e *Engine) dumpDatabases(ctx context.Context, captureID string, pg *pgCapt
 			return fmt.Errorf("end the capture transaction in %s/%s: %w", pg.service.Name, db.name, err)
 		}
 		db.close()
+		captured.SHA256 = fmt.Sprintf("%x", hash.Sum(nil))
 		store.Databases = append(store.Databases, captured)
 	}
 	return nil
@@ -284,7 +292,7 @@ func (e *Engine) restoreServer(ctx context.Context, container string, creds pgdu
 	}
 	globals, err := os.ReadFile(store.Dump)
 	if err != nil {
-		return err
+		return refuse("capture_incomplete", "cannot restore %s: cannot read the roles dump: %v", store.Service, err)
 	}
 	// pg_dumpall leaves out what a role does not have, such as a password or a
 	// connection limit, so the roles that already exist start without it.
@@ -319,17 +327,25 @@ func (e *Engine) restoreServer(ctx context.Context, container string, creds pgdu
 		}
 		dump, err := os.Open(db.Dump)
 		if err != nil {
-			return err
+			return refuse("capture_incomplete", "cannot restore %s: cannot read the dump for database %s: %v", store.Service, db.Name, err)
 		}
-		err = pgdump.RecreateDatabase(ctx, e.docker, container, admin, e.dir, dump)
+		hash := sha256.New()
+		archive := io.TeeReader(dump, hash)
+		err = pgdump.RecreateDatabase(ctx, e.docker, container, admin, e.dir, archive)
+		if err == nil {
+			_, err = io.Copy(io.Discard, archive)
+		}
 		dump.Close()
 		if err != nil {
 			return fmt.Errorf("restore database %s: %w", db.Name, err)
 		}
+		if fmt.Sprintf("%x", hash.Sum(nil)) != db.SHA256 {
+			return refuse("capture_incomplete", "the dump for %s/%s changed since capture; take a new capture", store.Service, db.Name)
+		}
 		// pg_dump leaves out that the source dropped the public schema every
 		// new database starts with, and, before Postgres 15, who owns it.
 		sql := "DROP SCHEMA IF EXISTS public"
-		if owner := want.publicOwner[db.Name]; owner != "" {
+		if owner := want.PublicOwner[db.Name]; owner != "" {
 			sql = "ALTER SCHEMA public OWNER TO " + quoteIdent(owner)
 		}
 		if _, err := query(db.Name, sql); err != nil {
@@ -378,14 +394,20 @@ func (e *Engine) restoreServer(ctx context.Context, container string, creds pgdu
 		}
 		return refuse("copy_incomplete", "the restored copy of %s differs from the source, seen from database %s: %s%s", store.Service, database, strings.Join(diffs, "; "), more)
 	}
-	if err := compare("template1", rolesQuery, want.roles); err != nil {
+	if err := compare("template1", rolesQuery, want.Roles); err != nil {
 		return err
 	}
-	if err := compare("template1", databaseDetailsQuery, want.databases); err != nil {
+	if err := compare("template1", databaseDetailsQuery, want.Databases); err != nil {
 		return err
+	}
+	objects := objectsQuery
+	if want.Major < 17 {
+		// Postgres 17 added MAINTAIN to owners' default privileges. Older
+		// dumps cannot express it. Still check grants to anyone else.
+		objects += ` WHERE NOT (a.privilege_type = 'MAINTAIN' AND a.grantee = o.owner AND NOT a.is_grantable)`
 	}
 	for _, name := range names {
-		if err := compare(name, objectsQuery, want.objects[name]); err != nil {
+		if err := compare(name, objects, want.Objects[name]); err != nil {
 			return err
 		}
 	}

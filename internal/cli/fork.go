@@ -136,12 +136,28 @@ func runFork(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	fs.DurationVar(&opts.WaitTimeout, "wait-timeout", 15*time.Minute, "how long to wait for another capture of the same project")
 	fs.BoolVar(&opts.AcceptExternalWriters, "accept-external-writers", false, "copy volumes that containers outside the project also mount")
 	fs.BoolVar(&opts.NoBuild, "no-build", false, "run the source's images instead of building services from the fork's code")
+	var images []string
+	fs.Func("image", "use a local image for one service, e.g. db=postgres:18 (repeat for other services)", func(value string) error {
+		images = append(images, value)
+		return nil
+	})
 	positional, err := parseInterleaved(fs, args)
 	if err != nil {
 		return err
 	}
 	if err := checkOutputFormat("fork", flags.format); err != nil {
 		return err
+	}
+	opts.Images = map[string]string{}
+	for _, value := range images {
+		service, image, ok := strings.Cut(value, "=")
+		if !ok || service == "" || image == "" || strings.HasPrefix(image, "-") || strings.ContainsAny(value, " \t\r\n") || strings.Contains(image, "=") {
+			return finishFork(stdout, flags, nil, &fork.Error{Code: "invalid_image", Message: "use --image service=image, for example --image db=postgres:18"}, nil)
+		}
+		if _, exists := opts.Images[service]; exists {
+			return finishFork(stdout, flags, nil, &fork.Error{Code: "invalid_image", Message: fmt.Sprintf("pass --image only once for %s", service)}, nil)
+		}
+		opts.Images[service] = image
 	}
 	if len(positional) > 1 {
 		return fmt.Errorf("bort fork takes one path, got %d", len(positional))

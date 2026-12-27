@@ -5,6 +5,7 @@ package fork
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +39,20 @@ type rewritePlan struct {
 type storeMount struct {
 	Target string
 	Volume string
+	PGData string
+	// Only logical restores need to match the new cluster after Compose starts.
+	SystemID string
+	// Creation identifies the fresh Docker volume before initdb runs.
+	Creation string
+}
+
+func (s storeMount) hidesPostgres(target string) bool {
+	if s.PGData == "" {
+		return false
+	}
+	target = filepath.Clean(unescapeCompose(target))
+	return target == filepath.Clean(s.Target) || isWithin(target, s.Target) &&
+		(target == filepath.Clean(s.PGData) || isWithin(s.PGData, target) || isWithin(target, s.PGData))
 }
 
 const (
@@ -147,6 +162,16 @@ func rewriteService(name string, service map[string]any, include map[string]bool
 		service["pull_policy"] = "never"
 		delete(service, "build")
 	}
+	// Postgres 18 changed its default directory. Use the same path in
+	// the named volume for both the restore and the running fork.
+	if pgdata := plan.StoreMounts[name].PGData; pgdata != "" {
+		env, _ := service["environment"].(map[string]any)
+		if env == nil {
+			env = map[string]any{}
+			service["environment"] = env
+		}
+		env["PGDATA"] = strings.ReplaceAll(pgdata, "$", "$$")
+	}
 	service["restart"] = "no"
 	if deploy, ok := service["deploy"].(map[string]any); ok {
 		delete(deploy, "restart_policy")
@@ -183,6 +208,15 @@ func rewriteService(name string, service map[string]any, include map[string]bool
 	labels["traefik.enable"] = "false"
 	service["labels"] = labels
 
+	if store := plan.StoreMounts[name]; store.PGData != "" {
+		tmpfs, _ := service["tmpfs"].([]any)
+		for _, entry := range tmpfs {
+			target, _, _ := strings.Cut(fmt.Sprint(entry), ":")
+			if store.hidesPostgres(target) {
+				return nil, refuse("store_mismatch", "tmpfs %s in %s overlaps captured Postgres data at %s", target, name, store.PGData)
+			}
+		}
+	}
 	volumes, err := rewriteMounts(name, service["volumes"], plan)
 	if err != nil {
 		return nil, err
@@ -207,6 +241,9 @@ func rewriteMounts(service string, raw any, plan rewritePlan) ([]any, error) {
 		target, _ := mount["target"].(string)
 		if hasStore && target == store.Target {
 			continue
+		}
+		if store.hidesPostgres(target) {
+			return nil, refuse("store_mismatch", "mount %s in %s would hide captured Postgres data at %s", target, service, store.PGData)
 		}
 		source, _ := mount["source"].(string)
 		readOnly, _ := mount["read_only"].(bool)

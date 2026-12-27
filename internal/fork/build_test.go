@@ -51,7 +51,7 @@ func TestPlanBuilds(t *testing.T) {
 	}
 
 	images, rendered := running(), load()
-	plan, err := planBuilds(rendered, "try", services, stores, images, false)
+	plan, err := planBuilds(rendered, "try", services, stores, images, nil, false)
 	if err != nil || fmt.Sprint(plan) != "{[tools web] [] [db]}" {
 		t.Fatalf("plan = %v, %v", plan, err)
 	}
@@ -62,15 +62,24 @@ func TestPlanBuilds(t *testing.T) {
 		t.Fatalf("image mount = %v, want the fork's build", mount)
 	}
 
+	// A runtime override belongs to one service, even if another service
+	// still needs its build.
 	images = running()
-	plan, err = planBuilds(load(), "try", services, stores, images, true)
-	if err != nil || fmt.Sprint(plan) != "{[] [admin assets tagged web worker] [db]}" || fmt.Sprint(images) != fmt.Sprint(running()) {
+	images["web"] = "sha256:replacement"
+	plan, err = planBuilds(load(), "try", services, stores, images, map[string]string{"web": "release:2"}, false)
+	if err != nil || images["web"] != "sha256:replacement" || images["worker"] != "bort-fork-try:web" || !slices.Contains(plan.Build, "web") {
+		t.Fatalf("plan with a replacement = %v, %v, images %v", plan, err, images)
+	}
+
+	images = running()
+	plan, err = planBuilds(load(), "try", services, stores, images, nil, true)
+	if err != nil || fmt.Sprint(plan) != "{[] [admin assets (mount app) tagged web worker] [db]}" || fmt.Sprint(images) != fmt.Sprint(running()) {
 		t.Fatalf("plan without builds = %v, %v, images %v", plan, err, images)
 	}
 
 	// With no running source there is no image to fall back to.
 	var forkErr *Error
-	if _, err := planBuilds(load(), "try", services, nil, map[string]string{}, true); !errors.As(err, &forkErr) || forkErr.Code != "no_image" {
+	if _, err := planBuilds(load(), "try", services, nil, map[string]string{}, nil, true); !errors.As(err, &forkErr) || forkErr.Code != "no_image" {
 		t.Fatalf("no build and no running source = %v, want no_image", err)
 	}
 }

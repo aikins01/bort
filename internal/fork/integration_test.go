@@ -307,6 +307,122 @@ func (s *stack) forkError(name string) Error {
 	return reply.Error
 }
 
+func TestIntegrationForkUpgradesPostgres(t *testing.T) {
+	if os.Getenv("BORT_DOCKER_TESTS") != "1" {
+		t.Skip("set BORT_DOCKER_TESTS=1 to run fork tests against real Docker")
+	}
+	root := t.TempDir()
+	s := &stack{t: t, bort: filepath.Join(root, "bort"), repo: filepath.Join(root, "app"), state: filepath.Join(root, "state"), project: fmt.Sprintf("upgrade%d", time.Now().UnixNano())}
+	if err := os.Mkdir(s.repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", s.bort, "../../cmd/bort").CombinedOutput(); err != nil {
+		t.Fatalf("build bort: %v\n%s", err, out)
+	}
+	const newer = "postgres:18.6-alpine"
+	for _, image := range []string{newer, "alpine:3"} {
+		if exec.Command("docker", "image", "inspect", image).Run() != nil {
+			dockerOut(t, "pull", image)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(s.repo, "version"), []byte("one"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	start := func(image, target string) {
+		config := fmt.Sprintf(`services:
+  db:
+    image: %s
+    environment: {POSTGRES_USER: app, POSTGRES_PASSWORD: secret, POSTGRES_DB: shop}
+    volumes: ["data:%s"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "shop"]
+      interval: 1s
+      retries: 30
+  app:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM alpine:3
+        COPY version /version
+    entrypoint: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 1; done"]
+    depends_on:
+      db: {condition: service_healthy}
+volumes: {data: {}}
+`, image, target)
+		if err := os.WriteFile(filepath.Join(s.repo, "compose.yaml"), []byte(config), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s.compose("up", "-d", "--build", "--wait")
+	}
+	t.Cleanup(func() { s.compose("down", "-v", "--rmi", "local", "-t", "1") })
+	start("postgres:17.10-alpine", "/var/lib/postgresql/data")
+	s.sql("shop", `CREATE ROLE reader; CREATE ROLE member VALID UNTIL '2030-01-01 12:00:00+02'; GRANT reader TO member; CREATE TABLE items (i int); INSERT INTO items VALUES (42); GRANT SELECT ON items TO reader; CREATE DATABASE extra OWNER reader;`)
+	s.sql("extra", `CREATE TABLE more (n int); INSERT INTO more VALUES (73);`)
+	fork := func(suffix string, args ...string) View {
+		name := s.project + suffix
+		t.Cleanup(func() { s.run(nil, "discard", name, "--force-worktree") })
+		return s.fork(name, args...)
+	}
+	check := func(view View) {
+		t.Helper()
+		db := container(t, view.Project, "db")
+		if got := dockerOut(t, "exec", db, "psql", "-U", "app", "-d", "shop", "-qAtc", "SET ROLE member; SELECT current_setting('server_version_num')::int / 10000, i FROM items"); got != "18|42" {
+			t.Fatalf("version and granted row = %q", got)
+		}
+		if got := dockerOut(t, "exec", db, "psql", "-U", "app", "-d", "extra", "-Atc", "SELECT pg_get_userbyid(datdba), n FROM pg_database, more WHERE datname = 'extra'"); got != "reader|73" {
+			t.Fatalf("second database owner and row = %q", got)
+		}
+	}
+	first := fork("direct", "--image", "db="+newer, "--image", "app=alpine:3")
+	check(first)
+	if got := dockerOut(t, "inspect", "-f", "{{.Image}}", container(t, first.Project, "app")); got != dockerOut(t, "image", "inspect", "-f", "{{.Id}}", "alpine:3") {
+		t.Fatalf("app did not use the replacement image: %s", got)
+	}
+	state := "capture:" + first.State.CaptureID
+	s.sql("shop", `INSERT INTO items VALUES (58)`)
+	runGit(t, s.repo, "init", "-q", "-b", "main")
+	runGit(t, s.repo, "add", ".")
+	runGit(t, s.repo, "commit", "-qm", "app")
+	ws := fork("workspace", "--state", state, "--max-capture-age", "0", "--image", "db="+newer)
+	check(ws)
+	db := container(t, ws.Project, "db")
+	dockerOut(t, "exec", db, "psql", "-U", "app", "-d", "shop", "-c", "INSERT INTO items VALUES (99)")
+	if err := os.WriteFile(filepath.Join(ws.Workspace.Path, "version"), []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := s.run(os.Stderr, "rebuild", ws.Name, "app"); err != nil {
+		t.Fatalf("rebuild: %v %s", err, out)
+	}
+	if dockerOut(t, "exec", container(t, ws.Project, "app"), "cat", "/version") != "two" || dockerOut(t, "exec", db, "psql", "-U", "app", "-d", "shop", "-Atc", "SELECT max(i) FROM items") != "99" {
+		t.Fatal("rebuild did not keep the upgraded fork's data and run the new code")
+	}
+	// A fresh 18 server has none of the 17 capture's data. Even without
+	// --image, the new server cannot start on the capture's physical files.
+	s.compose("down", "-v", "-t", "1")
+	start(newer, "/var/lib/postgresql")
+	runGit(t, s.repo, "commit", "-qam", "upgrade")
+	check(fork("reuse", "--state", state))
+	dumps, err := filepath.Glob(filepath.Join(s.state, "engine-*", "captures", first.State.CaptureID, "*.dump"))
+	if err != nil || len(dumps) == 0 {
+		t.Fatalf("missing database dumps: %v", err)
+	}
+	if err := os.Remove(dumps[0]); err != nil {
+		t.Fatal(err)
+	}
+	failed := s.project + "missing"
+	out, err := s.run(nil, "fork", "--name", failed, "--state", state, "--no-build", "--json")
+	var reply struct{ Error Error }
+	if err == nil || json.Unmarshal(out, &reply) != nil || reply.Error.Code != "capture_incomplete" || !strings.Contains(reply.Error.Message, "restore db") {
+		t.Fatalf("missing dump: %v %s", err, out)
+	}
+	if left := dockerOut(t, "ps", "-aq", "--filter", "label=bort.fork="+failed); left != "" {
+		t.Errorf("failed restore left containers %s", left)
+	}
+	if left := dockerOut(t, "volume", "ls", "-q", "--filter", "label=bort.fork="+failed); left != "" {
+		t.Errorf("failed restore left volumes %s", left)
+	}
+}
+
 func TestIntegrationForkCopiesTheWholePostgresServer(t *testing.T) {
 	s := newStack(t)
 	s.sql("shop", `
