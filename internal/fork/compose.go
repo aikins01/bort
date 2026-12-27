@@ -5,6 +5,7 @@ package fork
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -25,10 +26,10 @@ type rewritePlan struct {
 	// StoreMounts replace the data mount of a captured store with its
 	// prepared fork volume, keyed by service.
 	StoreMounts map[string]storeMount
-	// WorkspaceRoot, when set, is the worktree; bind mounts under it stay
-	// writable because they are the fork's own code.
-	WorkspaceRoot string
-	Routes        []ServiceRecord
+	// Writable binds inside an existing worktree edit the user's files directly.
+	WorkspaceRoot    string
+	ExistingWorktree bool
+	Routes           []ServiceRecord
 	// DockerSockets are the host paths of the Docker sockets; no bind may
 	// expose them, even through a parent directory.
 	DockerSockets []string
@@ -258,12 +259,32 @@ func rewriteMounts(service string, raw any, plan rewritePlan) ([]any, error) {
 			}
 			out = append(out, mount)
 		case "bind":
+			if plan.ExistingWorktree {
+				source = unescapeCompose(source)
+			}
 			if isDockerSocket(source) || exposesSocket(source, plan.DockerSockets) {
 				return nil, refuse("docker_socket", "service %s mounts the Docker socket (%s); a fork with it could control the host's containers", service, source)
 			}
 			inWorkspace := plan.WorkspaceRoot != "" && (source == plan.WorkspaceRoot || isWithin(source, plan.WorkspaceRoot))
+			if inWorkspace && plan.ExistingWorktree && !readOnly {
+				resolved, root := realPath(source), realPath(plan.WorkspaceRoot)
+				inWorkspace = resolved == root || isWithin(resolved, root)
+				mount["source"] = strings.ReplaceAll(resolved, "$", "$$")
+			}
 			if !readOnly && !inWorkspace {
 				return nil, refuse("writable_bind", "service %s mounts %s writable; forks cannot copy host directories outside the workspace, mount it read-only or use a named volume", service, source)
+			}
+			// Short bind syntax would create a directory even for a missing file.
+			if plan.ExistingWorktree && inWorkspace {
+				if _, err := os.Stat(source); err != nil {
+					return nil, refuse("missing_bind", "service %s needs %s in the worktree; provide it before forking: %v", service, source, err)
+				}
+				bind, _ := mount["bind"].(map[string]any)
+				if bind == nil {
+					bind = map[string]any{}
+					mount["bind"] = bind
+				}
+				bind["create_host_path"] = false
 			}
 			out = append(out, mount)
 		default:

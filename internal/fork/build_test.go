@@ -84,6 +84,31 @@ func TestPlanBuilds(t *testing.T) {
 	}
 }
 
+func TestBuildFileDollarInContext(t *testing.T) {
+	dir, err := filepath.Abs(filepath.Join(t.TempDir(), "$task"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM shop/base:1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rendered := parseRendered(t, `{"services":{"base":{"image":"shop/base:1","build":{"dockerfile_inline":"FROM scratch"}},"web":{"build":{"context":"/app"}}}}`)
+	escaped := strings.ReplaceAll(dir, "$", "$$")
+	out, warnings, err := buildFile(rendered, "try", []string{"web"}, func(string) string { return escaped })
+	if err != nil || len(warnings) != 0 || out["services"].(map[string]any)["base"] == nil {
+		t.Fatalf("base image dependency: %v, %v, %v", out, warnings, err)
+	}
+	if got := buildDefinition(out, "web")["context"]; got != escaped {
+		t.Fatalf("rendered context = %v, want %s", got, escaped)
+	}
+	if warnings := sharedContexts(out, filepath.Join(realPath(dir), "shop")); len(warnings) != 1 || !strings.Contains(warnings[0], dir) {
+		t.Fatalf("shared context: %v", warnings)
+	}
+}
+
 func TestBuildFile(t *testing.T) {
 	rendered := parseRendered(t, `{"name": "shop", "services": {
 		"base":  {"image": "shop/base:1", "build": {"context": "/w/base", "dockerfile_inline": "FROM shop/base:1"}},
@@ -278,15 +303,19 @@ func TestCaptureCoversSource(t *testing.T) {
 		"db":  {Kind: kindPostgres, ImageID: "pg17", DataTarget: "/data", Mounts: []manifest.Mount{{Type: "volume", Name: "pg", Target: "/data"}}},
 		"web": {Kind: kindWriter, Mounts: []manifest.Mount{{Type: "volume", Name: "uploads", Target: "/up"}, {Type: "volume", Name: "anon", Target: "/tmp"}}},
 	}, anonymous: map[string]bool{"anon": true}}
-	stores, volumes := []CaptureStore{{Service: "db", ImageID: "pg17", Target: "/data"}}, []CaptureVolume{{Source: "uploads"}}
+	stores, volumes := []CaptureStore{{Service: "db", ImageID: "pg17", Target: "/data", PGData: "/data"}}, []CaptureVolume{{Source: "uploads"}}
 	if !(&CaptureRecord{Stores: stores, Volumes: volumes}).covers(src) {
 		t.Error("a full capture must be reusable")
 	}
 	if (&CaptureRecord{Volumes: volumes}).covers(src) || (&CaptureRecord{Stores: stores}).covers(src) {
 		t.Error("a capture taken while a service was stopped lacks its data")
 	}
-	if (&CaptureRecord{Stores: []CaptureStore{{Service: "db", ImageID: "pg16", Target: "/data"}}, Volumes: volumes}).covers(src) {
+	if (&CaptureRecord{Stores: []CaptureStore{{Service: "db", ImageID: "pg16", Target: "/data", PGData: "/data"}}, Volumes: volumes}).covers(src) {
 		t.Error("data prepared by another image must not be reused")
+	}
+	src.Services["db"].Env = map[string]string{"PGDATA": "/data/other"}
+	if (&CaptureRecord{Stores: stores, Volumes: volumes}).covers(src) {
+		t.Error("a different data directory on the same mount must not be reused")
 	}
 }
 

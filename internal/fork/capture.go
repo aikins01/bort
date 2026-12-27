@@ -122,6 +122,9 @@ func (e *Engine) captureLocked(ctx context.Context, id string, src *sourceProjec
 		APIVersion:    captureAPIVersion,
 		ID:            id,
 		SourceProject: src.Name,
+		SourceDir:     realPath(src.WorkingDir),
+		ConfigFiles:   src.ConfigFiles,
+		EnvFiles:      src.EnvFiles,
 		Status:        captureCapturing,
 		Implicit:      opts.Implicit,
 		CreatedAt:     e.now().UTC(),
@@ -389,7 +392,7 @@ func (e *Engine) runCapture(ctx context.Context, src *sourceProject, record *Cap
 		if _, err := e.redis(ctx, rc.service, "BGSAVE"); err != nil {
 			return fmt.Errorf("start the Redis save for %s: %w", rc.service.Name, err)
 		}
-		record.Stores = append(record.Stores, CaptureStore{Service: rc.service.Name, Kind: kindRedis, ImageID: rc.service.ImageID, Target: rc.service.DataTarget, Capture: fmt.Sprintf("bort-cap-%s-redis%d", record.ID, i)})
+		record.Stores = append(record.Stores, CaptureStore{Service: rc.service.Name, Kind: kindRedis, ImageID: rc.service.ImageID, Target: rc.service.DataTarget, RedisDir: rc.dir, RedisFile: rc.dbfilename, RedisAOF: rc.appendonly, Capture: fmt.Sprintf("bort-cap-%s-redis%d", record.ID, i)})
 	}
 
 	if e.freezeHold > 0 {
@@ -675,9 +678,7 @@ func redisInfo(text string) map[string]string {
 	return info
 }
 
-// prepareRedisCapture waits for any background save to finish and records
-// LASTSAVE, so the capture's own save can be told apart.
-func (e *Engine) prepareRedisCapture(ctx context.Context, service *sourceService) (*redisCapture, error) {
+func (e *Engine) redisSettings(ctx context.Context, service *sourceService) (*redisCapture, error) {
 	rc := &redisCapture{service: service}
 	for _, key := range []string{"dir", "dbfilename", "appendonly"} {
 		out, err := e.redis(ctx, service, "CONFIG", "GET", key)
@@ -696,6 +697,61 @@ func (e *Engine) prepareRedisCapture(ctx context.Context, service *sourceService
 		case "appendonly":
 			rc.appendonly = lines[1] == "yes"
 		}
+	}
+	return rc, nil
+}
+
+// A changed command or mounted configuration can make Redis silently open
+// another file on the same volume. Check the effective settings after startup.
+func (e *Engine) verifyRedis(ctx context.Context, name string, store CaptureStore) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	id, err := e.docker.Output(ctx, "ps", "-q", "--filter", "label=com.docker.compose.project="+forkProject(name), "--filter", "label=com.docker.compose.service="+store.Service)
+	if err != nil {
+		return err
+	}
+	service := &sourceService{Name: store.Service, ContainerID: strings.TrimSpace(string(id))}
+	for {
+		rc, err := e.redisSettings(ctx, service)
+		if err == nil {
+			if rc.dir != store.RedisDir || rc.dbfilename != store.RedisFile || rc.appendonly != store.RedisAOF {
+				return refuse("redis_config_changed", "%s needs the capture's Redis dir, dbfilename and appendonly settings; restore them or pass --state empty", store.Service)
+			}
+			// prepareRedis writes the AOF using the image defaults. Redis
+			// before 7 has no appenddirname and returns an empty reply.
+			if rc.appendonly {
+				for key, want := range map[string]string{"appendfilename": "appendonly.aof", "appenddirname": "appendonlydir"} {
+					out, err := e.redis(ctx, service, "CONFIG", "GET", key)
+					if err != nil {
+						return err
+					}
+					lines := trimLines([]byte(out))
+					if key == "appenddirname" && len(lines) == 0 {
+						continue
+					}
+					if len(lines) != 2 || lines[1] != want {
+						return refuse("redis_config_changed", "%s needs the default Redis %s to read the prepared volume", store.Service, key)
+					}
+				}
+			}
+			return nil
+		}
+		var refusal *Error
+		if service.ContainerID == "" || ctx.Err() != nil || errors.As(err, &refusal) {
+			return err
+		}
+		if waitErr := e.sleep(ctx, 200*time.Millisecond); waitErr != nil {
+			return fmt.Errorf("verify Redis in %s: %w (last reply: %v)", store.Service, waitErr, err)
+		}
+	}
+}
+
+// prepareRedisCapture waits for any background save to finish and records
+// LASTSAVE, so the capture's own save can be told apart.
+func (e *Engine) prepareRedisCapture(ctx context.Context, service *sourceService) (*redisCapture, error) {
+	rc, err := e.redisSettings(ctx, service)
+	if err != nil {
+		return nil, err
 	}
 	deadline := e.now().Add(60 * time.Second)
 	for {

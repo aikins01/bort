@@ -308,6 +308,7 @@ func dockerfileText(build map[string]any) (string, error) {
 		context, _ := build["context"].(string)
 		path = filepath.Join(context, path)
 	}
+	path = unescapeCompose(path)
 	data, err := os.ReadFile(path)
 	if dir, name := filepath.Split(path); err != nil && name == "Dockerfile" {
 		// BuildKit accepts this spelling too.
@@ -515,7 +516,9 @@ func sharedContexts(build map[string]any, repo string) []string {
 			paths = append(paths, contexts[name])
 		}
 		for _, value := range paths {
-			if path, _ := value.(string); filepath.IsAbs(path) && isWithin(repo, realPath(path)) {
+			path, _ := value.(string)
+			path = unescapeCompose(path)
+			if filepath.IsAbs(path) && isWithin(repo, realPath(path)) {
 				warnings = append(warnings, fmt.Sprintf("%s is built from %s, which contains the main checkout, so it uses the code there, including uncommitted changes", service, path))
 			}
 		}
@@ -532,7 +535,7 @@ const buildLogLines = 20
 // with, because compose leaves the value of a secret read from the environment
 // out of what it renders. hint ends the error when the build fails or is
 // refused; note comes before it when the build fails.
-func (e *Engine) buildImages(ctx context.Context, fork, path, workingDir string, envFiles, services []string, note, hint string) error {
+func (e *Engine) buildImages(ctx context.Context, fork, path, worktree, workingDir string, envFiles, services []string, note, hint string) error {
 	if err := e.checkComposeBuilds(ctx, path, services, hint); err != nil {
 		return err
 	}
@@ -547,7 +550,7 @@ func (e *Engine) buildImages(ctx context.Context, fork, path, workingDir string,
 	// context only under the current directory.
 	runner := e.docker
 	if local, ok := runner.(localDocker); ok {
-		local.Dir = filepath.Join(e.forkDir(fork), "worktree")
+		local.Dir = worktree
 		runner = local
 	}
 	var output bytes.Buffer
@@ -618,6 +621,9 @@ func copyBuildSecrets(ctx context.Context, ws *WorkspaceRecord, build map[string
 		}
 	}
 	for _, file := range files {
+		if ws.Existing {
+			file = unescapeCompose(file)
+		}
 		if _, err := os.Stat(file); file == "" || err == nil || !isWithin(file, ws.Path) {
 			continue
 		}
@@ -625,7 +631,7 @@ func copyBuildSecrets(ctx context.Context, ws *WorkspaceRecord, build map[string
 		source := filepath.Join(ws.Repo, rel)
 		missing = append(missing, source, realPath(source))
 	}
-	copied, err := copyIgnored(ctx, ws.Repo, ws.Path, missing)
+	copied, err := ws.copyIgnored(ctx, missing)
 	ws.CopiedPaths = append(ws.CopiedPaths, copied...)
 	return err
 }
@@ -822,7 +828,7 @@ func (e *Engine) Rebuild(ctx context.Context, name, service string) (RebuildResu
 		}
 		envFiles = []string{empty}
 	}
-	if err := e.buildImages(ctx, name, buildPath, record.WorkingDir, envFiles, built, "", "The fork keeps running its current images."); err != nil {
+	if err := e.buildImages(ctx, name, buildPath, record.Workspace.Path, record.WorkingDir, envFiles, built, "", "The fork keeps running its current images."); err != nil {
 		return RebuildResult{}, err
 	}
 	// Restarts follow what each service started on, not what this build

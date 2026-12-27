@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 func git(ctx context.Context, dir string, args ...string) (string, error) {
@@ -34,17 +36,114 @@ func firstText(values ...string) string {
 	return ""
 }
 
-// repoRoot returns the main checkout containing dir, or "" when dir is not
-// in a git work tree.
-func repoRoot(ctx context.Context, dir string) string {
+// Git lists the main checkout first, even from a detached linked worktree.
+func checkoutRoots(ctx context.Context, dir string) (main, current string, err error) {
 	root, err := git(ctx, dir, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return ""
+		return "", "", nil
 	}
-	return realPath(root)
+	list, err := git(ctx, dir, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return "", "", err
+	}
+	first, _, _ := strings.Cut(list, "\x00")
+	return realPath(strings.TrimPrefix(first, "worktree ")), realPath(root), nil
+}
+
+// Some tools put linked worktrees inside the main checkout. Their projects
+// and captures belong to those worktrees, not to the enclosing directory.
+func inCheckout(dir, root string) (bool, error) {
+	if dir == root {
+		return true, nil
+	}
+	if !isWithin(dir, root) {
+		return false, nil
+	}
+	for ; dir != root; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); !os.IsNotExist(err) {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func forkBranch(name string) string { return "bort/" + name }
+
+// Prefer the worktree's own file or link. An ignored alias may exist only in
+// main, in which case the worktree can still supply its tracked target.
+func (ws WorkspaceRecord) linkedPath(ctx context.Context, path string) string {
+	if !filepath.IsAbs(path) || path == ws.Path {
+		return path
+	}
+	if isWithin(path, ws.Path) {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			return path
+		}
+		rel, _ := filepath.Rel(ws.Path, path)
+		path = filepath.Join(ws.Repo, rel)
+	}
+	if path != ws.Repo && !isWithin(path, ws.Repo) {
+		// Resolve a symlinked checkout prefix without losing a local
+		// override for a file below it, even when that file is missing.
+		prefix, rest := "/", strings.TrimPrefix(filepath.Clean(path), "/")
+		for rest != "" {
+			var part string
+			part, rest, _ = strings.Cut(rest, "/")
+			prefix = filepath.Join(prefix, part)
+			info, err := os.Lstat(prefix)
+			if err != nil {
+				break
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				prefix = realPath(prefix)
+			}
+			if prefix == ws.Repo || isWithin(prefix, ws.Repo) || prefix == ws.Path || isWithin(prefix, ws.Path) {
+				path = filepath.Join(prefix, rest)
+				break
+			}
+		}
+		if path == ws.Path || isWithin(path, ws.Path) || (path != ws.Repo && !isWithin(path, ws.Repo)) {
+			return path
+		}
+	}
+	rel, _ := filepath.Rel(ws.Repo, path)
+	local := filepath.Join(ws.Path, rel)
+	if _, err := os.Lstat(local); !os.IsNotExist(err) {
+		return local
+	}
+	real := realPath(path)
+	if real == path {
+		return local
+	}
+	if real != ws.Path && !isWithin(real, ws.Path) {
+		if real != ws.Repo && !isWithin(real, ws.Repo) {
+			return local
+		}
+		target, _ := filepath.Rel(ws.Repo, real)
+		real = filepath.Join(ws.Path, target)
+	}
+	if tracked, err := ws.trackedPath(ctx, rel); err != nil || tracked {
+		return local
+	}
+	return real
+}
+
+// A missing ancestor can itself be a deleted tracked link. Check the index
+// and HEAD so neither staged nor unstaged deletions get filled back in.
+func (ws WorkspaceRecord) trackedPath(ctx context.Context, rel string) (bool, error) {
+	for dir := filepath.Dir(rel); dir != "."; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(ws.Path, dir)); !os.IsNotExist(err) {
+			break
+		}
+		// Exclude descendants: a tracked sibling does not own this path.
+		out, err := git(ctx, ws.Path, "--no-literal-pathspecs", "ls-files", "--with-tree=HEAD", "--", ":(literal)"+dir, ":(exclude,literal)"+dir+"/")
+		if err != nil || out != "" {
+			return out != "", err
+		}
+	}
+	out, err := git(ctx, ws.Path, "--literal-pathspecs", "ls-files", "--with-tree=HEAD", "--", rel)
+	return out != "", err
+}
 
 // addWorktree checks out a new branch at HEAD into the state directory,
 // outside the repository, so a `.:/app` mount or a file watcher in the main
@@ -63,10 +162,10 @@ func addWorktree(ctx context.Context, repo, path, name string) (string, error) {
 	return base, nil
 }
 
-// copyIgnored copies paths that git does not carry into the worktree, such
-// as .env files, and returns them relative to the repository. A link to a file
-// becomes a copy of that file, in the worktree's version if git tracks it.
-func copyIgnored(ctx context.Context, repo, worktree string, paths []string) ([]string, error) {
+// copyIgnored fills in paths that Git does not carry into the worktree. Only
+// Bort-owned worktrees return paths for discard to exclude from dirty checks.
+func (ws WorkspaceRecord) copyIgnored(ctx context.Context, paths []string) ([]string, error) {
+	repo, worktree := ws.Repo, ws.Path
 	tracked := func(rel string) bool {
 		out, _ := git(ctx, repo, "ls-files", "--", rel)
 		return out != ""
@@ -76,16 +175,24 @@ func copyIgnored(ctx context.Context, repo, worktree string, paths []string) ([]
 	for _, path := range paths {
 		path = filepath.Join(realPath(filepath.Dir(path)), filepath.Base(path))
 		rel, err := filepath.Rel(repo, path)
-		if err != nil || rel == "." || strings.HasPrefix(rel, "..") || seen[rel] {
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") || seen[rel] || isWithin(worktree, path) || isWithin(path, worktree) || path == worktree {
+			continue
+		}
+		if skipCopy(rel) || skipCopy(realPath(path)) {
 			continue
 		}
 		seen[rel] = true
 		info, err := os.Stat(path)
-		if err != nil || tracked(rel) {
+		if err != nil {
 			continue
 		}
 		dst := filepath.Join(worktree, rel)
-		if throughLink(worktree, dst) {
+		if ws.Existing {
+			if _, err := os.Lstat(dst); err == nil && !info.IsDir() {
+				continue
+			}
+		}
+		if throughLink(worktree, dst) || tracked(rel) {
 			continue
 		}
 		if target := realPath(path); target != path && info.Mode().IsRegular() {
@@ -97,10 +204,21 @@ func copyIgnored(ctx context.Context, repo, worktree string, paths []string) ([]
 				}
 			}
 		}
-		if err := copyTree(path, dst); err != nil {
+		if ws.Existing {
+			owned, err := ws.trackedPath(ctx, rel)
+			if err != nil {
+				return copied, err
+			}
+			if owned {
+				continue
+			}
+		}
+		if err := ws.copyTree(path, rel); err != nil {
 			return copied, fmt.Errorf("copy %s into the worktree: %w", rel, err)
 		}
-		copied = append(copied, rel)
+		if !ws.Existing {
+			copied = append(copied, rel)
+		}
 	}
 	return copied, nil
 }
@@ -117,33 +235,56 @@ func throughLink(worktree, path string) bool {
 	return false
 }
 
-// copyTree copies src over dst. It never writes through a link in dst, which
-// may lead to the user's own files, and a link in src replaces nothing.
-func copyTree(src, dst string) error {
+func skipCopy(path string) bool {
+	path = "/" + strings.ToLower(path) + "/"
+	return strings.Contains(path, "/node_modules/") || strings.Contains(path, "/.git/")
+}
+
+// A linked worktree may already contain local configuration. Never replace it.
+func (ws WorkspaceRecord) copyTree(src, dst string) error {
+	root, err := os.OpenRoot(ws.Path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	// A concurrent build must not see a partial file under a temporary name
+	// that bypasses the worktree's .dockerignore rules.
+	staging, err := os.MkdirTemp(filepath.Dir(ws.Path), ".bort-copy-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(staging)
 	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
+		if skipCopy(info.Name()) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		rel, _ := filepath.Rel(src, path)
 		target := filepath.Join(dst, rel)
-		existing, err := os.Lstat(target)
+		existing, err := root.Lstat(target)
 		switch {
 		case info.IsDir():
 			if err == nil && !existing.IsDir() {
 				return filepath.SkipDir
 			}
-			return os.MkdirAll(target, info.Mode().Perm())
+			return root.MkdirAll(target, info.Mode().Perm())
+		case err == nil && (ws.Existing || info.Mode()&os.ModeSymlink != 0):
+			return nil
 		case info.Mode()&os.ModeSymlink != 0:
-			if err == nil {
-				return nil
-			}
 			link, err := os.Readlink(path)
 			if err != nil {
 				return err
 			}
-			return os.Symlink(link, target)
+			if err := root.Symlink(link, target); !os.IsExist(err) {
+				return err
+			}
 		case info.Mode().IsRegular():
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
 			in, err := os.Open(path)
@@ -151,17 +292,34 @@ func copyTree(src, dst string) error {
 				return err
 			}
 			defer in.Close()
-			// Paths can overlap, and a read-only copy cannot be rewritten.
-			_ = os.Remove(target)
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+			out, err := os.CreateTemp(staging, "file-*")
 			if err != nil {
 				return err
 			}
+			defer os.Remove(out.Name())
 			if _, err := io.Copy(out, in); err != nil {
 				out.Close()
 				return err
 			}
-			return out.Close()
+			if err := out.Chmod(info.Mode().Perm()); err != nil {
+				out.Close()
+				return err
+			}
+			if err := out.Close(); err != nil {
+				return err
+			}
+			dir, err := root.Open(filepath.Dir(target))
+			if err != nil {
+				return err
+			}
+			defer dir.Close()
+			if !ws.Existing {
+				return unix.Renameat(unix.AT_FDCWD, out.Name(), int(dir.Fd()), filepath.Base(target))
+			}
+			// Parallel forks must see either the complete file or no file.
+			if err := unix.Linkat(unix.AT_FDCWD, out.Name(), int(dir.Fd()), filepath.Base(target), 0); err != unix.EEXIST {
+				return err
+			}
 		}
 		return nil
 	})
@@ -265,6 +423,9 @@ func (s worktreeStatus) keepReason() string {
 }
 
 func removeWorktree(ctx context.Context, record WorkspaceRecord) error {
+	if record.Existing {
+		return nil
+	}
 	if _, err := os.Stat(record.Path); err == nil {
 		if _, err := git(ctx, record.Repo, "worktree", "remove", "--force", "--force", record.Path); err != nil {
 			return err

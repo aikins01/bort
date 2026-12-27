@@ -40,8 +40,13 @@ Look for `state: capture` and open the web service URL Bort prints. Check that
 you can see a record from the original. `bort forks --json` shows the connection
 details for scripts and database clients.
 
-Edit the code in the directory Bort prints next to `worktree:`. This separate
-checkout starts at your last commit, without pending edits to tracked files.
+Edit the code in the directory Bort prints next to `worktree:`. From the main
+checkout, Bort creates a worktree at your last commit, without pending edits
+to tracked files. If you run `bort fork` in an existing linked Git worktree,
+Bort uses that worktree, including uncommitted edits, and takes data from the
+main checkout's stack. With no running stack or usable recent capture, the
+default `--state auto` stops there. Use `--state empty` to start without data.
+
 Compose resolves the configuration again in the worktree, so untracked files
 Bort copies, such as `.env`, can supply different values than the running app uses.
 If Compose builds your service, rebuild it on the fork's existing data.
@@ -51,9 +56,10 @@ Replace `web` with the service name from your Compose file:
 bort rebuild try-checkout web
 ```
 
-Refresh the fork URL to check your change. **Before discarding**, save any edits
-to files Bort copied or Git ignores, such as `.env`. Those edits alone won't
-keep the worktree. Discard deletes the fork's data:
+Refresh the fork URL to check your change. Discard deletes the fork's data but
+keeps a pre-existing worktree and its branch. If Bort created the worktree,
+**save edits to copied or ignored files** such as `.env` before discarding.
+Those edits alone won't keep the worktree.
 
 ```sh
 bort discard try-checkout

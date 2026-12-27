@@ -75,19 +75,27 @@ func (e *Engine) scan(ctx context.Context) (manifest.Manifest, error) {
 }
 
 // findProjects returns the compose projects in m whose working directory is
-// dir or, when within is true, anywhere under dir.
-func findProjects(m manifest.Manifest, dir string, within bool) []manifest.App {
+// dir or, when within is true, a subdirectory of the same checkout.
+func findProjects(m manifest.Manifest, dir string, within bool) ([]manifest.App, error) {
 	var apps []manifest.App
 	for _, app := range m.Apps {
 		if !strings.HasPrefix(app.ID, "compose:") {
 			continue
 		}
 		wd := realPath(app.Labels["com.docker.compose.project.working_dir"])
-		if wd == dir || within && isWithin(wd, dir) {
+		match := wd == dir
+		if within {
+			var err error
+			match, err = inCheckout(wd, dir)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if match {
 			apps = append(apps, app)
 		}
 	}
-	return apps
+	return apps, nil
 }
 
 func findProjectByName(m manifest.Manifest, name string) (manifest.App, bool) {
@@ -252,12 +260,13 @@ type renderedCompose map[string]any
 
 // renderCompose renders the project's services, and with profiles also those
 // behind a profile that is not active.
-func (e *Engine) renderCompose(ctx context.Context, project, workingDir string, configFiles, envFiles []string, profiles bool) (renderedCompose, error) {
+func (e *Engine) renderCompose(ctx context.Context, project, workingDir string, configFiles, envFiles []string, profiles bool, flags ...string) (renderedCompose, error) {
 	args := composeArgs(project, workingDir, configFiles, envFiles)
 	if profiles {
 		args = append(args, "--profile", "*")
 	}
-	out, err := e.docker.Output(ctx, append(args, "config", "--format", "json")...)
+	args = append(args, "config", "--format", "json")
+	out, err := e.docker.Output(ctx, append(args, flags...)...)
 	if err != nil {
 		return nil, fmt.Errorf("render compose project %s: %w", project, err)
 	}
